@@ -21,6 +21,7 @@ local MAX_CANCELLED_JOBS=64
 local issuedResults,resultOrder={},{}
 local MAX_ISSUED_RESULTS=8192
 local nativeSnapshots={}
+local nativeSerial=0
 local rulesCache, rulesCacheKey
 local function bridge() return ExposedMembers and ExposedMembers.GSVReadV1 end
 local function issue(code, message) return {code=code,message=message} end
@@ -421,18 +422,37 @@ function ExposedMembers.GSValuationNativeReadV1(operation,playerID,kind,subjectI
         return result(errorResult("NATIVE_FULL_SNAPSHOT_DISABLED","Use snapshot_summary and snapshot_page"))
     end
     if operation=="snapshot_summary" then
-        local snapshot,why=API.Snapshot(playerID,{})
-        if not snapshot then return result(errorResult(why.code,why.message)) end
-        local plots,cities=GSVCore.Keys(snapshot.plots or {}),GSVCore.Keys(snapshot.cities or {})
-        nativeSnapshots[playerID]={snapshot=snapshot,plots=plots,cities=cities}
-        local visible=0
-        for _,p in pairs(snapshot.plots or {}) do if p.visible==true then visible=visible+1 end end
-        local metadata=snapshot.metadata or {}
-        return result({schemaVersion=1,playerID=playerID,turn=snapshot.turn,phase=snapshot.phase,
-            stateVersion=snapshot.stateVersion,plotCount=#plots,visiblePlotCount=visible,
-            cityCount=#cities,issueCount=#(snapshot.issues or {}),
-            rulesFingerprint=metadata.rulesFingerprint,
-            configurationFingerprint=metadata.configurationFingerprint,
+        if not b or type(b.NativeSummary)~="function" then
+            return result(errorResult("NATIVE_BOUNDED_READER_UNAVAILABLE","Bounded UI reader is unavailable"))
+        end
+        local ok,summary,why=pcall(b.NativeSummary,playerID)
+        if not ok or not summary then
+            local problem=publicIssue(why,"NATIVE_SUMMARY_UNAVAILABLE")
+            return result(errorResult(problem.code,problem.message))
+        end
+        if type(summary)~="table" or summary.playerID~=playerID
+            or not GSVCore.Finite(summary.turn) or summary.turn<0
+            or summary.turn>1000000 or summary.turn~=math.floor(summary.turn)
+            or not GSVCore.Finite(summary.plotCount) or summary.plotCount<0
+            or summary.plotCount>25000 or summary.plotCount~=math.floor(summary.plotCount)
+            or type(summary.cityHeaders)~="table" or #summary.cityHeaders>256 then
+            return result(errorResult("NATIVE_SUMMARY_UNAVAILABLE","Bounded summary shape is invalid"))
+        end
+        local hashOk,hash=pcall(GSVCore.Fingerprint,summary)
+        if not hashOk then
+            return result(errorResult("NATIVE_SUMMARY_UNAVAILABLE","Bounded summary cannot be fingerprinted"))
+        end
+        nativeSerial=nativeSerial+1
+        local version="native:"..tostring(generation)..":"..tostring(nativeSerial)..":"..hash
+        nativeSnapshots[playerID]={summary=summary,signature=hash,
+            stateVersion=version,generation=generation}
+        return result({schemaVersion=1,playerID=playerID,turn=summary.turn,phase="query",
+            stateVersion=version,plotCount=summary.plotCount,
+            cityCount=#(summary.cityHeaders or {}),
+            configurationFingerprint=summary.configurationFingerprint,
+            configurationStatus=summary.configurationStatus,
+            rulesStatus="not_read",visiblePlotCountStatus="not_read",
+            completeness="partial",consistency="live_pages_unpinned",
             pageByteLimit=NATIVE_PAGE_BYTES,pagePlotLimit=64,pageCityLimit=8,
             validation="not_runtime_verified"})
     end
@@ -442,23 +462,36 @@ function ExposedMembers.GSValuationNativeReadV1(operation,playerID,kind,subjectI
         if kind~="plots" and kind~="cities" then
             return result(errorResult("INVALID_PAGE_KIND","Use plots or cities"))
         end
-        local ids=entry[kind]
+        local total=kind=="plots" and entry.summary.plotCount
+            or #(entry.summary.cityHeaders or {})
         local maximum=kind=="plots" and 64 or 8
         if type(subjectID)~="number" or subjectID~=math.floor(subjectID)
-            or subjectID<0 or subjectID>#ids
+            or subjectID<0 or subjectID>total
             or type(plotID)~="number" or plotID~=math.floor(plotID)
             or plotID<1 or plotID>maximum then
             return result(errorResult("INVALID_PAGE_RANGE","Page range exceeds native bounds"))
         end
-        local valid,problem=validate(entry.snapshot)
-        if not valid then
+        if entry.generation~=generation or not b or type(b.NativeSummary)~="function"
+            or type(b.NativePage)~="function" then
             nativeSnapshots[playerID]=nil
-            return result(errorResult(problem.code,problem.message))
+            return result(errorResult("STALE_SNAPSHOT","Native diagnostic session changed"))
         end
-        local source=entry.snapshot[kind]
+        local freshOk,fresh=pcall(b.NativeSummary,playerID)
+        local hashOk,freshHash=pcall(GSVCore.Fingerprint,fresh)
+        if not freshOk or not fresh or not hashOk or freshHash~=entry.signature then
+            nativeSnapshots[playerID]=nil
+            return result(errorResult("STALE_SNAPSHOT","Native diagnostic summary changed"))
+        end
+        local readOk,pageItems,problem=pcall(b.NativePage,playerID,kind,subjectID,plotID,entry.summary)
+        if not readOk or type(pageItems)~="table" then
+            local public=publicIssue(problem,"NATIVE_PAGE_UNAVAILABLE")
+            return result(errorResult(public.code,public.message))
+        end
+        if #pageItems>plotID then
+            return result(errorResult("NATIVE_PAGE_UNAVAILABLE","Bounded reader exceeded requested page"))
+        end
         local items,bytes={},0
-        for i=subjectID+1,math.min(#ids,subjectID+plotID) do
-            local item=source[ids[i]]
+        for _,item in ipairs(pageItems) do
             local ok,encoded=pcall(GSVCore.ToJSON,item)
             if not ok or #encoded>NATIVE_PAGE_BYTES then
                 return result(errorResult("NATIVE_PAGE_ITEM_TOO_LARGE","A snapshot item exceeds the page budget"))
@@ -466,35 +499,18 @@ function ExposedMembers.GSValuationNativeReadV1(operation,playerID,kind,subjectI
             if bytes+#encoded>NATIVE_PAGE_BYTES then break end
             items[#items+1]=item;bytes=bytes+#encoded
         end
-        if #items==0 and subjectID<#ids then
+        if #items==0 and subjectID<total then
             return result(errorResult("NATIVE_PAGE_ITEM_TOO_LARGE","A snapshot item exceeds the page budget"))
         end
         local nextOffset=subjectID+#items
-        return result({schemaVersion=1,kind=kind,stateVersion=entry.snapshot.stateVersion,
-            offset=subjectID,nextOffset=nextOffset,total=#ids,done=nextOffset>=#ids,
-            items=items,validation="not_runtime_verified"})
+        return result({schemaVersion=1,kind=kind,stateVersion=entry.stateVersion,
+            offset=subjectID,nextOffset=nextOffset,total=total,done=nextOffset>=total,
+            items=items,completeness="partial",consistency="live_pages_unpinned",
+            validation="not_runtime_verified"})
     end
-    if operation~="candidates" and operation~="evaluate" then
-        return result(errorResult("UNKNOWN_OPERATION",tostring(operation)))
+    if operation=="candidates" or operation=="evaluate" then
+        return result(errorResult("NATIVE_EVALUATION_DISABLED","Use the public UI valuation service"))
     end
-    local entry=nativeSnapshots[playerID]
-    if not entry then return result(errorResult("SNAPSHOT_REQUIRED","Call snapshot_summary first")) end
-    local snapshot=entry.snapshot
-    if type(kind)~="string" or #kind>32 then return result(errorResult("INVALID_KIND","kind must be a short name")) end
-    local subject={cityID=subjectID,plotID=plotID}
-    local candidates,coverage=API.Candidates(snapshot,kind,subject)
-    if not candidates then return result(errorResult(coverage.code,coverage.message)) end
-    if operation=="candidates" then
-        local bounded={}
-        for i=1,math.min(16,#candidates) do bounded[i]=candidates[i] end
-        return result({items=bounded,total=#candidates,truncated=#candidates>16,coverage=coverage})
-    end
-    if type(key)~="string" or #key>128 then return result(errorResult("INVALID_KEY","key must be a short rule ID")) end
-    for _,candidate in ipairs(candidates) do
-        if candidate.key==key and (plotID==nil or candidate.plotID==plotID) then
-            return result(API.Evaluate(snapshot,candidate,{}))
-        end
-    end
-    return result(errorResult("CANDIDATE_NOT_FOUND","No matching visible candidate"))
+    return result(errorResult("UNKNOWN_OPERATION",tostring(operation)))
 end
 print("GSV|api=1|read_only=1|runtime_verified=0")

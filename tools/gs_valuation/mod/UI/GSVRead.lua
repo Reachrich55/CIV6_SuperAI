@@ -246,6 +246,125 @@ local function config()
         mods=mods,modsReadError=modsError or (rawMods==nil and "active_mods_unavailable" or nil),
         modes=mode,gameVersion=static(UI,"GetAppVersion")}
 end
+-- Native diagnostics must not materialize the public full-map snapshot. These
+-- readers use only bounded own-city headers and one requested page of plots.
+-- Pages are live observations, not a pinned or complete state snapshot.
+local function nativeInteger(n,maximum)
+    return GSVCore.Finite(n) and n==math.floor(n) and n>=0 and n<=maximum
+end
+local function nativeBoolean(v)
+    return v==true or v==false or v==0 or v==1
+end
+function R.NativeSummary(playerID)
+    local scoped,scopeError=playerScope(playerID)
+    if not scoped then return nil,scopeError end
+    local player=Players and Players[playerID]
+    local visibility=PlayersVisibility and PlayersVisibility[playerID]
+    if not player or not visibility then
+        return nil,{code="NATIVE_READ_UNAVAILABLE",message="Local player visibility is unavailable"}
+    end
+    local turn=static(Game,"GetCurrentGameTurn")
+    local plotCount=static(Map,"GetPlotCount")
+    if not nativeInteger(turn,1000000) or not nativeInteger(plotCount,MAX_PLOTS) then
+        return nil,{code="NATIVE_READ_UNAVAILABLE",message="Turn or map size is unavailable"}
+    end
+    local cityHeaders={}
+    local ok=members(call(player,"GetCities"),function(city)
+        local id,owner=call(city,"GetID"),call(city,"GetOwner")
+        local x,y,population=call(city,"GetX"),call(city,"GetY"),call(city,"GetPopulation")
+        if not nativeInteger(id,65535) or owner~=playerID
+            or not nativeInteger(x,MAX_PLOTS) or not nativeInteger(y,MAX_PLOTS)
+            or not nativeInteger(population,1000) then error("native_city_header_unavailable") end
+        cityHeaders[#cityHeaders+1]={id=id,x=x,y=y,population=population}
+    end)
+    if not ok then
+        return nil,{code="NATIVE_CITY_HEADERS_UNAVAILABLE",message="Own city headers are unavailable"}
+    end
+    table.sort(cityHeaders,function(a,b) return a.id<b.id end)
+    for i=2,#cityHeaders do
+        if cityHeaders[i-1].id==cityHeaders[i].id then
+            return nil,{code="NATIVE_CITY_HEADERS_UNAVAILABLE",message="Own city IDs are ambiguous"}
+        end
+    end
+    local cfg=config()
+    local okConfig,configHash=pcall(GSVCore.Fingerprint,cfg)
+    local configComplete=type(cfg.ruleset)=="string" and type(cfg.gameSpeed)=="string"
+        and type(cfg.gameVersion)=="string" and type(cfg.mods)=="table"
+        and cfg.modsReadError==nil and okConfig
+    return {schemaVersion=1,playerID=playerID,turn=turn,plotCount=plotCount,
+        cityHeaders=cityHeaders,
+        configurationFingerprint=configComplete and configHash or nil,
+        configurationStatus=configComplete and "read" or "unknown",
+        visibilityScope="player",completeness="partial",consistency="live_pages_unpinned",
+        rulesStatus="not_read",visiblePlotCountStatus="not_read"}
+end
+function R.NativePage(playerID,kind,offset,count,summary)
+    local scoped,scopeError=playerScope(playerID)
+    if not scoped then return nil,scopeError end
+    if type(summary)~="table" or summary.playerID~=playerID then
+        return nil,{code="NATIVE_SUMMARY_REQUIRED",message="A local native summary is required"}
+    end
+    local maximum=kind=="plots" and 64 or kind=="cities" and 8
+    local total=kind=="plots" and summary.plotCount
+        or kind=="cities" and #(summary.cityHeaders or {})
+    local totalLimit=kind=="plots" and MAX_PLOTS or MAX_CITIES
+    if not maximum or not nativeInteger(total,totalLimit)
+        or not nativeInteger(offset,total)
+        or not nativeInteger(count,maximum) or count<1 then
+        return nil,{code="INVALID_PAGE_RANGE",message="Native page range is unavailable"}
+    end
+    local items={}
+    if kind=="cities" then
+        local player=Players and Players[playerID]
+        local cities=call(player,"GetCities")
+        if not cities then
+            return nil,{code="NATIVE_CITY_HEADERS_UNAVAILABLE",message="Own cities are unavailable"}
+        end
+        for i=offset+1,math.min(total,offset+count) do
+            local header=summary.cityHeaders[i]
+            local city=call(cities,"FindID",header.id)
+            if not city or call(city,"GetOwner")~=playerID
+                or call(city,"GetPopulation")~=header.population then
+                return nil,{code="STALE_SNAPSHOT",message="Own city header changed"}
+            end
+            items[#items+1]={id=header.id,x=header.x,y=header.y,
+                population=header.population,owner=playerID,fields="basic_header_only"}
+        end
+    else
+        local visibility=PlayersVisibility and PlayersVisibility[playerID]
+        if not visibility then
+            return nil,{code="NATIVE_READ_UNAVAILABLE",message="Local player visibility is unavailable"}
+        end
+        for id=offset,math.min(total-1,offset+count-1) do
+            local plot=static(Map,"GetPlotByIndex",id)
+            if not plot or call(plot,"GetIndex")~=id then
+                return nil,{code="NATIVE_PLOT_UNAVAILABLE",message="Requested plot is unavailable"}
+            end
+            local x,y=call(plot,"GetX"),call(plot,"GetY")
+            if not nativeInteger(x,MAX_PLOTS) or not nativeInteger(y,MAX_PLOTS) then
+                return nil,{code="NATIVE_PLOT_UNAVAILABLE",message="Plot coordinates are unavailable"}
+            end
+            local visible=call(visibility,"IsVisible",x,y)
+            local revealed=call(visibility,"IsRevealed",x,y)
+            if not nativeBoolean(visible) or not nativeBoolean(revealed) then
+                return nil,{code="NATIVE_VISIBILITY_UNAVAILABLE",message="Plot visibility is unavailable"}
+            end
+            local item={id=id,visible=flag(visible),revealed=flag(revealed)}
+            if item.visible then
+                item.x=x;item.y=y;item.revealed=true
+                item.owner=call(plot,"GetOwner")
+                if item.owner==playerID then
+                    local city=static(Cities,"GetPlotPurchaseCity",plot)
+                    if city and call(city,"GetOwner")==playerID then
+                        item.cityID=call(city,"GetID")
+                    end
+                end
+            elseif item.revealed then item.x=x;item.y=y end
+            items[#items+1]=item
+        end
+    end
+    return items
+end
 function R.Capabilities()
     return {source="official_ui",readOnly=true,nativeEnabled=false,coreFixEnabled=false,
         decisionPlayerScope="Game.GetLocalPlayer_only",nonLocalAIValidated=false,
