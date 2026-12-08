@@ -419,9 +419,14 @@ for _,name in ipairs(tradeEffects) do
             intercontinental=a.Intercontinental},"trade_route_branch_and_duration_unmodelled")
     end
 end
+-- This percentage can already be present in GetAdjacencyYield. Only expose
+-- the raw rule and current readout; the unmodified base and rounding are not
+-- available for a candidate branch.
+-- @supports-effect EFFECT_ADJUST_DISTRICT_YIELD_MODIFIER
 effect.EFFECT_ADJUST_DISTRICT_YIELD_MODIFIER=function(r,_,_,a,x,source)
     local n=amount(a)
-    if not C.Finite(n) or not six[a.YieldType] or not x.city or not x.district then
+    if not exactArgs(a,{Amount=true,YieldType=true})
+        or not C.Finite(n) or not six[a.YieldType] or not x.city or not x.district then
         issue(r,"district_modifier_context_unknown",source);return
     end
     potential(r,"district_yield_modifier",source,{cityID=x.city.id,
@@ -715,7 +720,8 @@ local function modifier(r,rules,s,id,origin,depth,visited,inheritedContext,allow
     visited[id]=true
     local a=C.Args(rules,"ModifierArguments","ModifierId",id)
     local e=dynamic.EffectType
-    if e=="EFFECT_ADJUST_DISTRICT_YIELD_BASED_ON_ADJACENCY_BONUS"
+    if e=="EFFECT_ADJUST_DISTRICT_YIELD_MODIFIER"
+        or e=="EFFECT_ADJUST_DISTRICT_YIELD_BASED_ON_ADJACENCY_BONUS"
         or e=="EFFECT_ADJUST_CITY_APPEAL"
         or e=="EFFECT_ADJUST_PLAYER_FREE_RESOURCE_IMPORT_EXTRACTION"
         or e=="EFFECT_GRANT_PRODUCTION_IN_CITY"
