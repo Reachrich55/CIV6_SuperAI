@@ -1,0 +1,1685 @@
+-- GS economic marginal-value model. All inputs and outputs are plain data.
+-- Static handlers describe possible rule effects; they are not game validation.
+-- @supports-table Buildings
+-- @supports-table Buildings_XP2
+-- @supports-table Building_YieldChanges
+-- @supports-table Building_YieldChangesBonusWithPower
+-- @supports-table Building_YieldsPerEra
+-- @supports-table Building_GreatPersonPoints
+-- @supports-table Districts
+-- @supports-table District_GreatPersonPoints
+-- @supports-table Improvements
+-- @supports-table Improvement_YieldChanges
+-- @supports-table Improvement_BonusYieldChanges
+-- @supports-table Improvement_Tourism
+-- @supports-table Feature_Removes
+-- @supports-table Resource_Harvests
+-- @supports-table Feature_YieldChanges
+-- @supports-table Resource_YieldChanges
+-- @supports-table Projects
+-- @supports-table Project_YieldConversions
+-- @supports-table Project_BuildingCosts
+-- @supports-table Project_GreatPersonPoints
+-- @supports-table District_TradeRouteYields
+-- @supports-table Technologies
+-- @supports-table Civics
+-- @supports-table Policies
+-- @supports-table Governments
+-- @supports-table GovernorPromotions
+-- @supports-table Beliefs
+-- @supports-table GreatPersonIndividuals
+-- @supports-effect EFFECT_ATTACH_MODIFIER
+GSVEvaluator={}
+local E,C,Q=GSVEvaluator,GSVCore,GSVRequirements
+local six={YIELD_FOOD=true,YIELD_PRODUCTION=true,YIELD_GOLD=true,YIELD_SCIENCE=true,YIELD_CULTURE=true,YIELD_FAITH=true}
+local roots={Building={"Buildings","BuildingType","BuildingModifiers"},Wonder={"Buildings","BuildingType","BuildingModifiers"},
+ District={"Districts","DistrictType","DistrictModifiers"},Improvement={"Improvements","ImprovementType","ImprovementModifiers"},
+ Project={"Projects","ProjectType","ProjectCompletionModifiers"},Technology={"Technologies","TechnologyType","TechnologyModifiers"},
+ Civic={"Civics","CivicType","CivicModifiers"},Policy={"Policies","PolicyType","PolicyModifiers"},
+ Government={"Governments","GovernmentType","GovernmentModifiers"},Governor={"GovernorPromotions","GovernorPromotionType","GovernorPromotionModifiers"},
+ Belief={"Beliefs","BeliefType","BeliefModifiers"},GreatPerson={"GreatPersonIndividuals","GreatPersonIndividualType","GreatPersonIndividualBirthModifiers"}}
+local playerRoot={Technology=true,Civic=true,Policy=true,Government=true,Belief=true,GreatPerson=true}
+local function issue(r,code,source,detail) C.Issue(r,code,source,detail) end
+local function add(r,bucket,key,n,source,cityID,plotID)
+    if not C.Finite(n) then issue(r,"missing_or_invalid_amount",source,key);return end
+    -- An already consumed grant does not disappear when a policy or government
+    -- is replaced. Only active recurring effects and capacities are removed.
+    if r._replacementBaseline and bucket=="oneTime" then return end
+    C.Add(r.delta[bucket],key,n)
+    if cityID~=nil then
+        local id=tostring(cityID)
+        local c=r.delta.byCity[id] or {};r.delta.byCity[id]=c
+        local part=c[bucket] or {};c[bucket]=part;C.Add(part,key,n)
+    end
+    if plotID~=nil then
+        local id=tostring(plotID)
+        local p=r.delta.byPlot[id] or {};r.delta.byPlot[id]=p
+        local part=p[bucket] or {};p[bucket]=part;C.Add(part,key,n)
+    end
+    r.breakdown[#r.breakdown+1]={source=source,bucket=bucket,key=key,amount=n,cityID=cityID,plotID=plotID}
+end
+local function value(row,key) return tonumber(row and row[key]) end
+local function known(s,key)
+    if not key then return true end
+    if s.knownTechs and s.knownTechs[key]~=nil then return s.knownTechs[key]==true end
+end
+local function civic(s,key)
+    if not key then return true end
+    if s.knownCivics and s.knownCivics[key]~=nil then return s.knownCivics[key]==true end
+end
+local function hasUnlock(s,row)
+    local tech,civ=known(s,row.PrereqTech),civic(s,row.PrereqCivic)
+    local obsoleteTech,obsoleteCivic=false,false
+    if row.ObsoleteTech then obsoleteTech=known(s,row.ObsoleteTech) end
+    if row.ObsoleteCivic then obsoleteCivic=civic(s,row.ObsoleteCivic) end
+    if tech==false or civ==false or obsoleteTech==true or obsoleteCivic==true then return false end
+    if tech==nil or civ==nil or obsoleteTech==nil or obsoleteCivic==nil then return nil end
+    return true
+end
+local function tableYields(r,rules,tableName,field,key,amount,cityID,plotID)
+    for _,row in ipairs(C.Rows(rules,tableName,field,key)) do
+        local enabled=hasUnlock(r._snapshot,row)
+        if enabled==nil then issue(r,"unlock_state_unknown",tableName,key)
+        elseif enabled then
+            local n=value(row,amount)
+            if n then add(r,"recurring",row.YieldType,n,tableName..":"..key,cityID,plotID)
+            else issue(r,"invalid_rule_amount",tableName,key) end
+        end
+    end
+end
+local function staticRow(r,rules,tableName,field,key,cityID)
+    local row=C.Row(rules,tableName,field,key)
+    if not row then issue(r,"missing_rule",tableName,key);return end
+    local function number(name)
+        local raw=row[name]
+        if raw==nil then return nil end
+        local n=tonumber(raw)
+        if not C.Finite(n) then issue(r,"invalid_static_rule_amount",tableName..":"..key,name);return nil end
+        return n
+    end
+    local housing=number("Housing")
+    if housing and housing~=0 then
+        local divisor=1
+        if tableName=="Improvements" then
+            local tiles=row.TilesRequired==nil and 1 or number("TilesRequired")
+            if not tiles or tiles<=0 then
+                issue(r,"improvement_housing_divisor_unknown",tableName,key)
+                housing=nil
+            else divisor=tiles end
+        end
+        if housing then add(r,"metrics","HOUSING",housing/divisor,tableName..":"..key,cityID) end
+    end
+    local amenities=number("Entertainment")
+    if amenities and amenities~=0 then add(r,"metrics","AMENITIES",amenities,tableName..":"..key,cityID) end
+    local maintenance=number("Maintenance")
+    if maintenance and maintenance~=0 then
+        if maintenance<0 then issue(r,"invalid_static_rule_amount",tableName..":"..key,"Maintenance")
+        else
+            add(r,"recurring","YIELD_GOLD",-maintenance,tableName..":"..key..":maintenance",cityID)
+            r.costs.maintenancePerTurn=(r.costs.maintenancePerTurn or 0)+maintenance
+        end
+    end
+    local slots=number("CitizenSlots")
+    if slots then
+        if slots<0 then issue(r,"invalid_static_rule_amount",tableName..":"..key,"CitizenSlots")
+        elseif slots>0 then add(r,"metrics","CITIZEN_SLOTS",slots,tableName..":"..key,cityID) end
+    end
+    return row
+end
+local function points(r,rules,tableName,field,key,cityID,bucket)
+    for _,row in ipairs(C.Rows(rules,tableName,field,key)) do
+        local n=value(row,"PointsPerTurn") or value(row,"Points")
+        if n and row.GreatPersonClassType then
+            add(r,bucket or "recurring",row.GreatPersonClassType.."_POINTS",n,tableName..":"..key,cityID)
+        else issue(r,"invalid_point_rule",tableName,key) end
+    end
+end
+local function cityContexts(s) local out={};for _,k in ipairs(C.Keys(s.cities or {})) do out[#out+1]=s.cities[k] end;return out end
+local function amount(a) return tonumber(a.Amount or a.YieldChange or a.Delta or a.PointsPerTurn) end
+local effect={}
+E.Effects=effect
+local function potential(r,kind,source,details,reason)
+    local row={kind=kind,source=source,direction=r._replacementBaseline and -1 or 1,
+        status="rule_potential_not_settled"}
+    for key,value in pairs(details or {}) do
+        if type(value)=="string" or type(value)=="boolean" or C.Finite(value) then row[key]=value end
+    end
+    r.rulePotentials=r.rulePotentials or {}
+    r.rulePotentials[#r.rulePotentials+1]=row
+    issue(r,reason or "effect_downstream_unresolved",source)
+end
+local function yieldEffect(bucket,scale)
+    return function(r,_,_,a,x,source)
+        local n=amount(a)
+        if not n or not a.YieldType then issue(r,"invalid_modifier_arguments",source);return end
+        add(r,bucket,a.YieldType,n*(scale and scale(x) or 1),source,x.city and x.city.id,x.plot and x.plot.id)
+    end
+end
+-- @supports-effect EFFECT_ADJUST_CITY_YIELD_CHANGE
+effect.EFFECT_ADJUST_CITY_YIELD_CHANGE=yieldEffect("recurring")
+-- @supports-effect EFFECT_ADJUST_PLAYER_YIELD_CHANGE
+effect.EFFECT_ADJUST_PLAYER_YIELD_CHANGE=yieldEffect("recurring")
+-- @supports-effect EFFECT_ADJUST_CITY_ALL_YIELDS_CHANGE
+effect.EFFECT_ADJUST_CITY_ALL_YIELDS_CHANGE=function(r,_,_,a,x,source)
+    local n=amount(a)
+    if not n or not x.city then issue(r,"all_yields_city_context_unknown",source);return end
+    for _,yieldType in ipairs(C.YIELDS) do add(r,"recurring",yieldType,n,source,x.city.id) end
+end
+-- @supports-effect EFFECT_GRANT_YIELD
+effect.EFFECT_GRANT_YIELD=yieldEffect("oneTime")
+-- @supports-effect EFFECT_ADJUST_CITY_YIELD_PER_POPULATION
+effect.EFFECT_ADJUST_CITY_YIELD_PER_POPULATION=function(r,_,_,a,x,source)
+    local n=amount(a)
+    if n and a.YieldType and x.city and C.Finite(x.city.population) then
+        add(r,"recurring",a.YieldType,n*x.city.population,source,x.city.id)
+    else issue(r,"population_or_yield_unknown",source) end
+end
+-- @supports-effect EFFECT_ADJUST_PLOT_YIELD
+effect.EFFECT_ADJUST_PLOT_YIELD=function(r,_,_,a,x,source)
+    local n=amount(a);if not n or not a.YieldType or not x.plot then issue(r,"plot_modifier_context_unknown",source);return end
+    if x.plot.worked==nil then issue(r,"plot_worker_count_unknown",source,x.plot.id);return end
+    if x.plot.worked>0 then add(r,"recurring",a.YieldType,n*x.plot.worked,source,x.plot.cityID,x.plot.id)
+    else add(r,"metrics",a.YieldType.."_UNWORKED_POTENTIAL",n,source,x.plot.cityID,x.plot.id) end
+end
+-- @supports-effect EFFECT_ADJUST_CITY_YIELD_MODIFIER
+effect.EFFECT_ADJUST_CITY_YIELD_MODIFIER=function(r,_,_,a,x,source)
+    local n=amount(a)
+    local base=x.city and x.city.yieldBases and x.city.yieldBases[a.YieldType]
+    if n and base and a.YieldType then add(r,"recurring",a.YieldType,base*n/100,source,x.city.id)
+    else issue(r,"modifier_base_unknown",source,a.YieldType) end
+end
+-- @supports-effect EFFECT_ADJUST_GREAT_PERSON_POINTS
+effect.EFFECT_ADJUST_GREAT_PERSON_POINTS=function(r,_,_,a,x,source)
+    local n=amount(a)
+    if n and a.GreatPersonClassType then add(r,"recurring",a.GreatPersonClassType.."_POINTS",n,source,x.city and x.city.id)
+    else issue(r,"great_person_class_unknown",source) end
+end
+-- @supports-effect EFFECT_ADJUST_INFLUENCE_POINTS_PER_TURN
+effect.EFFECT_ADJUST_INFLUENCE_POINTS_PER_TURN=function(r,_,_,a,x,source)
+    local n=amount(a);if n then add(r,"recurring","INFLUENCE_POINTS",n,source,x.city and x.city.id) else issue(r,"invalid_modifier_arguments",source) end
+end
+-- @supports-effect EFFECT_ADJUST_PLAYER_EXTRA_FAVOR_PER_TURN
+effect.EFFECT_ADJUST_PLAYER_EXTRA_FAVOR_PER_TURN=function(r,_,_,a,x,source)
+    local n=amount(a);if n then add(r,"recurring","DIPLOMATIC_FAVOR",n,source,x.city and x.city.id) else issue(r,"invalid_modifier_arguments",source) end
+end
+-- @supports-effect EFFECT_ADD_PLAYER_FAVOR
+effect.EFFECT_ADD_PLAYER_FAVOR=function(r,_,_,a,x,source)
+    local n=amount(a);if n then add(r,"oneTime","DIPLOMATIC_FAVOR",n,source,x.city and x.city.id) else issue(r,"invalid_modifier_arguments",source) end
+end
+-- @supports-effect EFFECT_GRANT_INFLUENCE_TOKEN
+effect.EFFECT_GRANT_INFLUENCE_TOKEN=function(r,_,_,a,x,source)
+    local n=amount(a) or 1;add(r,"oneTime","ENVOYS",n,source,x.city and x.city.id)
+end
+-- @supports-effect EFFECT_GRANT_UNIT_IN_CITY
+effect.EFFECT_GRANT_UNIT_IN_CITY=function(r,_,_,a,x,source)
+    local n=amount(a)
+    if not C.Finite(n) or n<0 or n~=math.floor(n) or type(a.UnitType)~="string"
+        or not a.UnitType:match("^UNIT_[A-Z0-9_]+$") then
+        issue(r,"granted_unit_arguments_unknown",source);return
+    end
+    if not x.city then issue(r,"granted_unit_spawn_city_unknown",source,a.UnitType);return end
+    -- Preserve the unit as an unpriced asset. A unit's production price is not
+    -- an automatically realised yield and may depend on replacement rules.
+    add(r,"oneTime","GRANTED_"..a.UnitType,n,source,x.city.id)
+end
+-- @supports-effect EFFECT_ADJUST_PLAYER_GOVERNOR_POINTS
+effect.EFFECT_ADJUST_PLAYER_GOVERNOR_POINTS=function(r,_,_,a,x,source)
+    local n=amount(a);if n then add(r,"oneTime","GOVERNOR_TITLES",n,source,x.city and x.city.id) else issue(r,"invalid_modifier_arguments",source) end
+end
+-- @supports-effect EFFECT_ADJUST_CITY_POPULATION
+effect.EFFECT_ADJUST_CITY_POPULATION=function(r,_,_,a,x,source)
+    local n=amount(a);if n then add(r,"oneTime","POPULATION",n,source,x.city and x.city.id) else issue(r,"invalid_modifier_arguments",source) end
+end
+-- @supports-effect EFFECT_ADJUST_CITY_IDENTITY_PER_TURN
+effect.EFFECT_ADJUST_CITY_IDENTITY_PER_TURN=function(r,_,_,a,x,source)
+    local n=amount(a);if n then add(r,"metrics","LOYALTY_PER_TURN",n,source,x.city and x.city.id) else issue(r,"invalid_modifier_arguments",source) end
+end
+-- @supports-effect EFFECT_ADJUST_CITY_GROWTH
+effect.EFFECT_ADJUST_CITY_GROWTH=function(r,_,_,a,x,source)
+    local n=amount(a)
+    if not n or not x.city then issue(r,"growth_city_context_unknown",source);return end
+    add(r,"metrics","GROWTH_RATE_PERCENT",n,source,x.city.id)
+    issue(r,"growth_downstream_effect_unresolved",source)
+end
+-- @supports-effect EFFECT_ADJUST_PLAYER_GOVERNMENT_SLOT_TYPE
+effect.EFFECT_ADJUST_PLAYER_GOVERNMENT_SLOT_TYPE=function(r,_,_,a,x,source)
+    local slot=a.GovernmentSlotType
+    local short=type(slot)=="string" and slot:match("^SLOT_([A-Z_]+)$")
+    if not short then issue(r,"government_slot_type_unknown",source);return end
+    local n=a.Amount==nil and 1 or tonumber(a.Amount)
+    if not C.Finite(n) then issue(r,"invalid_modifier_arguments",source);return end
+    add(r,"metrics","GOVERNMENT_SLOT_"..short,n,source)
+    issue(r,"policy_slot_followup_unmodelled",source)
+end
+-- @supports-effect EFFECT_ADJUST_TRADE_ROUTE_CAPACITY
+effect.EFFECT_ADJUST_TRADE_ROUTE_CAPACITY=function(r,_,_,a,x,source)
+    local n=amount(a)
+    if n then add(r,"metrics","TRADE_ROUTE_CAPACITY",n,source,x.city and x.city.id)
+    else issue(r,"invalid_modifier_arguments",source) end
+end
+-- @supports-effect EFFECT_ADJUST_PLAYER_RESOURCE_STOCKPILE_CAP
+effect.EFFECT_ADJUST_PLAYER_RESOURCE_STOCKPILE_CAP=function(r,_,_,a,x,source)
+    local n=amount(a)
+    if n then add(r,"metrics","RESOURCE_STOCKPILE_CAP",n,source,x.city and x.city.id)
+    else issue(r,"invalid_modifier_arguments",source) end
+end
+-- @supports-effect EFFECT_ADJUST_CITY_FREE_POWER
+effect.EFFECT_ADJUST_CITY_FREE_POWER=function(r,_,_,a,x,source)
+    local n=amount(a)
+    if not n then issue(r,"invalid_modifier_arguments",source);return end
+    if not x.city then issue(r,"power_city_context_unknown",source);return end
+    add(r,"metrics","FREE_POWER",n,source,x.city.id)
+    -- Power can enable other buildings, change fuel use and affect other cities.
+    issue(r,"power_downstream_effect_unresolved",source)
+end
+-- Flat great-work yield rules can be multiplied by the owned city's fully
+-- observed work count. ScalingFactor needs an unmodified per-object base.
+local function exactArgs(a,expected)
+    local count=0
+    for key in pairs(a or {}) do
+        if not expected[key] then return false end
+        count=count+1
+    end
+    local required=0;for _ in pairs(expected) do required=required+1 end
+    return count==required
+end
+local function greatWorkYieldArguments(a)
+    if type(a.GreatWorkObjectType)~="string"
+        or not a.GreatWorkObjectType:match("^GREATWORKOBJECT_[A-Z0-9_]+$")
+        or not six[a.YieldType] then return nil end
+    if exactArgs(a,{GreatWorkObjectType=true,YieldType=true,YieldChange=true}) then
+        local n=tonumber(a.YieldChange)
+        if C.Finite(n) then return "flat",n end
+    elseif exactArgs(a,{GreatWorkObjectType=true,YieldType=true,ScalingFactor=true}) then
+        local n=tonumber(a.ScalingFactor)
+        if C.Finite(n) and n>0 then return "scale",n end
+    end
+end
+-- @supports-effect EFFECT_ADJUST_CITY_GREATWORK_YIELD
+effect.EFFECT_ADJUST_CITY_GREATWORK_YIELD=function(r,_,_,a,x,source)
+    local city=x.city
+    local shape,n=greatWorkYieldArguments(a)
+    if not city or not shape then
+        issue(r,"great_work_rule_context_unknown",source);return
+    end
+    local count=city.greatWorkCountByObjectType and city.greatWorkCountByObjectType[a.GreatWorkObjectType]
+    if city.greatWorksComplete~=true or (count~=nil and (not C.Finite(count) or count<0)) then
+        potential(r,"great_work_yield_rule",source,{cityID=city.id,
+            objectType=a.GreatWorkObjectType,yieldType=a.YieldType,
+            rawYieldChange=shape=="flat" and n or nil,
+            rawScalingFactor=shape=="scale" and n or nil},
+            "great_work_count_incomplete");return
+    end
+    count=count or 0
+    if shape=="flat" then
+        add(r,"recurring",a.YieldType,n*count,source,city.id)
+        issue(r,"great_work_yield_stacking_unverified",source)
+    else
+        potential(r,"great_work_yield_scale",source,{cityID=city.id,
+            objectType=a.GreatWorkObjectType,yieldType=a.YieldType,
+            objectCount=count,rawScalingFactor=n},
+            "great_work_unmodified_base_unknown")
+    end
+end
+local function tourismArguments(a)
+    local scale=tonumber(a.ScalingFactor)
+    if not C.Finite(scale) or scale<=0 then return nil end
+    if exactArgs(a,{ScalingFactor=true,GreatWorkObjectType=true})
+        and type(a.GreatWorkObjectType)=="string"
+        and a.GreatWorkObjectType:match("^GREATWORKOBJECT_[A-Z0-9_]+$") then
+        return scale
+    end
+    if exactArgs(a,{ScalingFactor=true,ImprovementType=true})
+        and type(a.ImprovementType)=="string"
+        and a.ImprovementType:match("^IMPROVEMENT_[A-Z0-9_]+$") then
+        return scale
+    end
+    if exactArgs(a,{ScalingFactor=true,BoostsWonders=true})
+        and (a.BoostsWonders=="1" or a.BoostsWonders==1 or a.BoostsWonders==true) then
+        return scale
+    end
+end
+-- @supports-effect EFFECT_ADJUST_CITY_TOURISM
+effect.EFFECT_ADJUST_CITY_TOURISM=function(r,_,_,a,x,source)
+    if not x.city then issue(r,"tourism_city_context_unknown",source);return end
+    local scale=tourismArguments(a)
+    if not scale then issue(r,"tourism_rule_arguments_unknown",source);return end
+    local count=x.city.greatWorksComplete==true and a.GreatWorkObjectType and x.city.greatWorkCountByObjectType
+        and x.city.greatWorkCountByObjectType[a.GreatWorkObjectType]
+    potential(r,"tourism_scale",source,{cityID=x.city.id,
+        objectType=a.GreatWorkObjectType,objectCount=count,
+        improvementType=a.ImprovementType,boostsWonders=a.BoostsWonders,
+        rawScalingFactor=scale},"tourism_unmodified_base_unknown")
+end
+-- The argument is a district tourism rule, not a confirmed empire-wide
+-- tourism increment. Preserve its subject and amount for later parity tests.
+effect.EFFECT_ADJUST_DISTRICT_TOURISM_CHANGE=function(r,_,_,a,x,source)
+    local n=tonumber(a.Amount)
+    if not C.Finite(n) then issue(r,"district_tourism_rule_amount_unknown",source);return end
+    potential(r,"district_tourism_rule",source,{rawAmount=n,
+        cityID=x.city and x.city.id,districtType=x.district,
+        districtPlotID=x.instance and x.instance.plotID,
+        currentCityTourism=x.city and x.city.tourismPerTurn},
+        "district_tourism_application_unverified")
+end
+local productionEffects={
+    "EFFECT_ADJUST_BUILDING_PRODUCTION","EFFECT_ADJUST_DISTRICT_PRODUCTION",
+    "EFFECT_ADJUST_ALL_DISTRICTS_PRODUCTION","EFFECT_ADJUST_PROJECT_PRODUCTION",
+    "EFFECT_ADJUST_ALL_PROJECTS_PRODUCTION","EFFECT_ADJUST_UNIT_PRODUCTION",
+    "EFFECT_ADJUST_WONDER_ERA_PRODUCTION","EFFECT_ADJUST_CITY_PRODUCTION_DISTRICT",
+}
+for _,name in ipairs(productionEffects) do
+    effect[name]=function(r,_,_,a,x,source)
+        local n=amount(a)
+        if not C.Finite(n) then issue(r,"production_rule_amount_unknown",source);return end
+        potential(r,"future_production_modifier",source,{effect=name,cityID=x.city and x.city.id,
+            rawAmount=n,buildingType=a.BuildingType,districtType=a.DistrictType,
+            projectType=a.ProjectType,unitType=a.UnitType,eraType=a.EraType},
+            "future_production_cost_branch_unmodelled")
+    end
+end
+-- The official cache currently uses this effect only for military promotion
+-- classes. Inspect arguments per instance; future civilian classes fail closed.
+local militaryPromotionClasses={}
+for _,suffix in ipairs({"AIR_BOMBER","AIR_FIGHTER","ANTI_CAVALRY","HEAVY_CAVALRY",
+    "LIGHT_CAVALRY","MELEE","NAVAL_CARRIER","NAVAL_MELEE","NAVAL_RAIDER",
+    "NAVAL_RANGED","RANGED","SIEGE","SUPPORT"}) do
+    militaryPromotionClasses["PROMOTION_CLASS_"..suffix]=true
+end
+effect.EFFECT_ADJUST_UNIT_TAG_ERA_PRODUCTION=function(r,_,_,a,_,source)
+    local fields=0
+    for name in pairs(a) do
+        if name~="Amount" and name~="EraType" and name~="UnitPromotionClass" then
+            issue(r,"unit_tag_era_production_scope_unknown",source);return
+        end
+        fields=fields+1
+    end
+    local amount=tonumber(a.Amount)
+    if fields==3 and C.Finite(amount) and militaryPromotionClasses[a.UnitPromotionClass]
+        and type(a.EraType)=="string"
+        and (a.EraType:match("^ERA_[%w_]+$") or a.EraType=="NO_ERA") then
+        C.Issue(r,"excluded_military_unit_production",source,a.UnitPromotionClass,"note")
+    else issue(r,"unit_tag_era_production_scope_unknown",source) end
+end
+local tradeEffects={
+    "EFFECT_ADJUST_TRADE_ROUTE_YIELD","EFFECT_ADJUST_TRADE_ROUTE_YIELD_FOR_DOMESTIC",
+    "EFFECT_ADJUST_TRADE_ROUTE_YIELD_FOR_INTERNATIONAL",
+    "EFFECT_ADJUST_TRADE_ROUTE_YIELD_TO_OTHERS",
+    "EFFECT_ADJUST_PLAYER_TRADE_ROUTE_YIELD_MODIFIER",
+    "EFFECT_ADJUST_CITY_TRADE_ROUTE_YIELD_FOR_INTERNATIONAL",
+}
+for _,name in ipairs(tradeEffects) do
+    effect[name]=function(r,_,_,a,x,source)
+        local n=amount(a)
+        if not C.Finite(n) or not six[a.YieldType] then
+            issue(r,"trade_route_rule_arguments_unknown",source);return
+        end
+        potential(r,"trade_route_rule",source,{effect=name,cityID=x.city and x.city.id,
+            yieldType=a.YieldType,rawAmount=n,origin=a.Origin,destination=a.Destination,
+            intercontinental=a.Intercontinental},"trade_route_branch_and_duration_unmodelled")
+    end
+end
+effect.EFFECT_ADJUST_DISTRICT_YIELD_MODIFIER=function(r,_,_,a,x,source)
+    local n=amount(a)
+    if not C.Finite(n) or not six[a.YieldType] or not x.city or not x.district then
+        issue(r,"district_modifier_context_unknown",source);return
+    end
+    potential(r,"district_yield_modifier",source,{cityID=x.city.id,
+        districtType=x.district,plotID=x.plot and x.plot.id,
+        yieldType=a.YieldType,rawAmount=n,
+        currentAdjacency=x.instance and x.instance.adjacency
+            and x.instance.adjacency[a.YieldType]},
+        "district_unmodified_adjacency_and_rounding_unknown")
+end
+-- Mirroring an adjacency yield needs the unmodified source adjacency and the
+-- game's stacking/rounding order. The current district readout is evidence,
+-- not a safe multiplier for a candidate branch.
+-- @supports-effect EFFECT_ADJUST_DISTRICT_YIELD_BASED_ON_ADJACENCY_BONUS
+effect.EFFECT_ADJUST_DISTRICT_YIELD_BASED_ON_ADJACENCY_BONUS=function(r,_,_,a,x,source)
+    if not exactArgs(a,{YieldTypeToGrant=true,YieldTypeToMirror=true})
+        or not six[a.YieldTypeToGrant] or not six[a.YieldTypeToMirror] then
+        issue(r,"adjacency_mirror_rule_arguments_unknown",source);return
+    end
+    if not x.city or not x.district or not x.instance then
+        issue(r,"adjacency_mirror_district_context_unknown",source);return
+    end
+    local current=x.instance.adjacency and x.instance.adjacency[a.YieldTypeToMirror]
+    potential(r,"adjacency_mirror_rule",source,{cityID=x.city.id,
+        districtType=x.district,plotID=x.instance.plotID,
+        grantYieldType=a.YieldTypeToGrant,mirrorYieldType=a.YieldTypeToMirror,
+        observedCurrentMirrorAdjacency=current},
+        "adjacency_mirror_unmodified_base_and_rounding_unknown")
+end
+-- Appeal changes can affect tile yields, national parks, tourism, and
+-- settlement constraints. Preserve the raw rule without pricing them.
+-- @supports-effect EFFECT_ADJUST_CITY_APPEAL
+effect.EFFECT_ADJUST_CITY_APPEAL=function(r,_,_,a,x,source)
+    local n=tonumber(a.Amount)
+    if not exactArgs(a,{Amount=true}) or not C.Finite(n) then
+        issue(r,"city_appeal_rule_arguments_unknown",source);return
+    end
+    potential(r,"city_appeal_rule",source,{rawAmount=n,
+        observedCityContextID=x.city and x.city.id},
+        "appeal_plot_scope_and_downstream_unknown")
+end
+-- @supports-effect EFFECT_ADJUST_PLAYER_FREE_RESOURCE_IMPORT_EXTRACTION
+effect.EFFECT_ADJUST_PLAYER_FREE_RESOURCE_IMPORT_EXTRACTION=function(r,_,_,a,_,source)
+    local n=tonumber(a.Amount)
+    if not exactArgs(a,{Amount=true,ResourceType=true}) or not C.Finite(n)
+        or type(a.ResourceType)~="string"
+        or not a.ResourceType:match("^RESOURCE_[A-Z0-9_]+$") then
+        issue(r,"resource_import_extraction_rule_arguments_unknown",source);return
+    end
+    potential(r,"resource_import_extraction_rule",source,
+        {resourceType=a.ResourceType,rawAmount=n},
+        "resource_import_eligibility_and_accumulation_unknown")
+end
+-- @supports-effect EFFECT_GRANT_PRODUCTION_IN_CITY
+effect.EFFECT_GRANT_PRODUCTION_IN_CITY=function(r,_,_,a,x,source)
+    local n=tonumber(a.Amount)
+    if not exactArgs(a,{Amount=true,KeepOverflow=true}) or not C.Finite(n)
+        or (a.KeepOverflow~="0" and a.KeepOverflow~=0 and a.KeepOverflow~=false) then
+        issue(r,"city_production_grant_rule_arguments_unknown",source);return
+    end
+    if not x.city then issue(r,"city_production_grant_context_unknown",source);return end
+    potential(r,"one_time_city_production_grant",source,
+        {cityID=x.city.id,rawAmount=n,keepOverflow=false},
+        "city_production_grant_target_and_overflow_unknown")
+end
+local adjacencyEffects={EFFECT_TERRAIN_ADJACENCY="terrain",
+    EFFECT_FEATURE_ADJACENCY="feature",EFFECT_DISTRICT_ADJACENCY="district"}
+for name,field in pairs(adjacencyEffects) do
+    effect[name]=function(r,_,_,a,x,source)
+        local n=amount(a)
+        if not C.Finite(n) or not six[a.YieldType] or type(a.DistrictType)~="string"
+            or not x.city then issue(r,"adjacency_rule_arguments_unknown",source);return end
+        local target=field=="terrain" and a.TerrainType or field=="feature" and a.FeatureType
+        local instances=x.city.districtInstances
+        if type(instances)~="table" then issue(r,"adjacency_district_instances_unknown",source);return end
+        local matched=false
+        for _,district in ipairs(instances) do
+            if district.key==a.DistrictType then
+                matched=true
+                local plot=x.snapshot.plots and x.snapshot.plots[district.plotID]
+                local count,complete=0,type(plot)=="table" and plot.visible==true
+                    and type(plot.neighbors)=="table" and #plot.neighbors<=6
+                if complete then
+                    for _,id in ipairs(plot.neighbors) do
+                        local neighbor=x.snapshot.plots[id]
+                        if not neighbor or neighbor.visible~=true then complete=false
+                        elseif field=="district" then
+                            if type(neighbor.district)=="string" then count=count+1
+                            elseif neighbor.district==nil then complete=false end
+                        elseif neighbor[field]==target then count=count+1
+                        elseif neighbor[field]==nil then complete=false end
+                    end
+                end
+                potential(r,"adjacency_rule",source,{cityID=x.city.id,
+                    districtType=a.DistrictType,plotID=district.plotID,
+                    neighborField=field,neighborType=target,yieldType=a.YieldType,
+                    rawAmount=n,matchingVisibleNeighbors=count,neighborhoodComplete=complete},
+                    "adjacency_stacking_and_rounding_unverified")
+            end
+        end
+        if not matched then
+            potential(r,"adjacency_rule",source,{cityID=x.city.id,
+                districtType=a.DistrictType,neighborField=field,neighborType=target,
+                yieldType=a.YieldType,rawAmount=n},"future_district_adjacency_unmodelled")
+        end
+    end
+end
+effect.EFFECT_ADJUST_BUILDING_YIELD_MODIFIERS_FOR_DISTRICT=function(r,_,_,a,x,source)
+    local n=amount(a)
+    if not C.Finite(n) or not six[a.YieldType] or not x.city
+        or type(a.DistrictType)~="string" then
+        issue(r,"district_building_modifier_arguments_unknown",source);return
+    end
+    potential(r,"district_building_yield_modifier",source,{cityID=x.city.id,
+        districtType=a.DistrictType,yieldType=a.YieldType,rawAmount=n},
+        "district_building_unmodified_yield_unknown")
+end
+effect.EFFECT_ADJUST_DISTRICT_YIELD_BASED_ON_APPEAL=function(r,_,_,a,x,source)
+    local n=tonumber(a.YieldChange)
+    local threshold=tonumber(a.RequiredAppeal)
+    if not C.Finite(n) or not C.Finite(threshold) or not six[a.YieldType]
+        or type(a.DistrictType)~="string" or not x.city then
+        issue(r,"appeal_district_rule_arguments_unknown",source);return
+    end
+    local matched=false
+    for _,district in ipairs(x.city.districtInstances or {}) do
+        if district.key==a.DistrictType then
+            matched=true
+            local plot=x.snapshot.plots and x.snapshot.plots[district.plotID]
+            local appeal=plot and plot.visible==true and plot.appeal or nil
+            potential(r,"appeal_district_yield",source,{cityID=x.city.id,
+                districtType=a.DistrictType,plotID=district.plotID,
+                yieldType=a.YieldType,rawYieldChange=n,requiredAppeal=threshold,
+                observedAppeal=appeal,observedThresholdMet=C.Finite(appeal)
+                    and (appeal>=threshold and "yes" or "no") or nil},
+                "district_appeal_yield_settlement_unverified")
+        end
+    end
+    if not matched then
+        potential(r,"appeal_district_yield",source,{cityID=x.city.id,
+            districtType=a.DistrictType,yieldType=a.YieldType,
+            rawYieldChange=n,requiredAppeal=threshold},
+            "future_district_appeal_unmodelled")
+    end
+end
+-- @supports-effect EFFECT_ADJUST_CITY_YIELD_FROM_POWERED_BUILDING
+effect.EFFECT_ADJUST_CITY_YIELD_FROM_POWERED_BUILDING=function(r,_,_,a,x,source)
+    local n=tonumber(a.Amount)
+    if not exactArgs(a,{Amount=true,YieldType=true})
+        or not C.Finite(n) or not six[a.YieldType] then
+        issue(r,"powered_building_rule_arguments_unknown",source);return
+    end
+    if not x.city then issue(r,"powered_building_city_context_unknown",source);return end
+    potential(r,"powered_building_yield",source,{cityID=x.city.id,
+        yieldType=a.YieldType,rawAmount=n,currentCityPowered=x.city.powered},
+        "powered_building_count_and_future_power_unknown")
+end
+-- A power-demand rule is not equivalent to an observed shortage. The power
+-- manager, fuel order and building activation must be compared separately.
+-- @supports-effect EFFECT_ADJUST_CITY_REQUIRED_POWER
+effect.EFFECT_ADJUST_CITY_REQUIRED_POWER=function(r,_,_,a,x,source)
+    local n=tonumber(a.Amount)
+    if not exactArgs(a,{Amount=true}) or not C.Finite(n) then
+        issue(r,"required_power_rule_arguments_unknown",source);return
+    end
+    if not x.city then issue(r,"required_power_city_context_unknown",source);return end
+    potential(r,"city_required_power_rule",source,{cityID=x.city.id,
+        rawAmount=n,currentCityPowered=x.city.powered},
+        "required_power_supply_and_downstream_unknown")
+end
+-- @supports-effect EFFECT_ADJUST_RESOURCE_POWER_PROVIDED_GOVERNOR
+effect.EFFECT_ADJUST_RESOURCE_POWER_PROVIDED_GOVERNOR=function(r,_,_,a,x,source)
+    local n=tonumber(a.Amount)
+    if not exactArgs(a,{Amount=true}) or not C.Finite(n) then
+        issue(r,"governor_fuel_power_rule_arguments_unknown",source);return
+    end
+    potential(r,"governor_fuel_power_rule",source,{rawAmount=n,
+        observedCityContextID=x.city and x.city.id},
+        "governor_fuel_consumption_and_power_unknown")
+end
+local function resourceRule(r,a,x,source,kind,requiresCity)
+    local n=tonumber(a.Amount)
+    if not exactArgs(a,{Amount=true,ResourceType=true}) or not C.Finite(n)
+        or type(a.ResourceType)~="string"
+        or not a.ResourceType:match("^RESOURCE_[A-Z0-9_]+$") then
+        issue(r,"resource_accumulation_rule_arguments_unknown",source);return
+    end
+    if requiresCity and not x.city then
+        issue(r,"resource_accumulation_city_context_unknown",source);return
+    end
+    potential(r,kind,source,{resourceType=a.ResourceType,rawAmount=n,
+        cityID=requiresCity and x.city and x.city.id},
+        "resource_extraction_stockpile_and_consumption_unknown")
+end
+-- @supports-effect EFFECT_ADJUST_CITY_EXTRA_ACCUMULATION_SPECIFIC_RESOURCE
+effect.EFFECT_ADJUST_CITY_EXTRA_ACCUMULATION_SPECIFIC_RESOURCE=function(r,_,_,a,x,source)
+    resourceRule(r,a,x,source,"city_resource_accumulation_rule",true)
+end
+-- @supports-effect EFFECT_ADJUST_PLAYER_RESOURCE_ACCUMULATION_MODIFIER
+effect.EFFECT_ADJUST_PLAYER_RESOURCE_ACCUMULATION_MODIFIER=function(r,_,_,a,x,source)
+    resourceRule(r,a,x,source,"player_resource_accumulation_rule",false)
+end
+effect.EFFECT_ADD_RELIGIOUS_BELIEF_YIELD=function(r,_,_,a,x,source)
+    local n=amount(a)
+    if not C.Finite(n) or not six[a.YieldType] or type(a.BeliefYieldType)~="string" then
+        issue(r,"belief_yield_rule_arguments_unknown",source);return
+    end
+    potential(r,"belief_yield_rule",source,{cityID=x.city and x.city.id,
+        yieldType=a.YieldType,beliefYieldType=a.BeliefYieldType,
+        rawAmount=n,perXItems=tonumber(a.PerXItems),districtType=a.DistrictType},
+        "belief_followers_and_scope_unverified")
+end
+-- @supports-effect EFFECT_ADJUST_BUILDING_YIELD_CHANGE
+effect.EFFECT_ADJUST_BUILDING_YIELD_CHANGE=function(r,rules,_,a,x,source)
+    local n=amount(a)
+    if not n or not a.BuildingType or not a.YieldType then issue(r,"invalid_modifier_arguments",source);return end
+    local city=x.city
+    if not city then issue(r,"building_city_context_unknown",source);return end
+    local targets={a.BuildingType}
+    for _,replacement in ipairs(C.Rows(rules,"BuildingReplaces","ReplacesBuildingType",a.BuildingType)) do
+        if replacement.CivUniqueBuildingType then targets[#targets+1]=replacement.CivUniqueBuildingType end
+    end
+    local present,matched,missing=false,nil,false
+    for _,target in ipairs(targets) do
+        local held=city.buildings and city.buildings[target]
+        if held==true then present=true;matched=target;break end
+        if held==nil then missing=true end
+    end
+    local option=r.candidate
+    if option and (option.kind=="Building" or option.kind=="Wonder") and option.cityID==city.id then
+        for _,target in ipairs(targets) do
+            if option.key==target then present=true;matched=target;break end
+        end
+    end
+    if not present and missing then present=nil end
+    if present==nil then issue(r,"building_presence_unknown",source,a.BuildingType);return end
+    if not present then return end
+    local pillaged=city.buildingPillaged and city.buildingPillaged[matched]
+    if pillaged==true then return end
+    if pillaged==nil and not (option and option.key==matched and option.cityID==city.id) then
+        issue(r,"building_pillage_state_unknown",source,a.BuildingType);return
+    end
+    add(r,"recurring",a.YieldType,n,source,city.id)
+end
+-- @supports-effect EFFECT_ADJUST_DISTRICT_GREAT_PERSON_POINTS
+effect.EFFECT_ADJUST_DISTRICT_GREAT_PERSON_POINTS=function(r,_,_,a,x,source)
+    local n=amount(a)
+    if not n or not a.GreatPersonClassType or not x.city or not x.district then
+        issue(r,"district_great_person_context_unknown",source);return
+    end
+    add(r,"recurring",a.GreatPersonClassType.."_POINTS",n,source,x.city.id)
+end
+-- @supports-effect EFFECT_ADJUST_DISTRICT_YIELD_CHANGE
+effect.EFFECT_ADJUST_DISTRICT_YIELD_CHANGE=function(r,_,_,a,x,source)
+    local n=amount(a)
+    if not n or not a.YieldType or not x.city or not x.district then
+        issue(r,"district_yield_context_unknown",source);return
+    end
+    add(r,"recurring",a.YieldType,n,source,x.city.id,x.plot and x.plot.id)
+end
+-- @supports-effect EFFECT_ADJUST_DISTRICT_BASE_YIELD_CHANGE
+effect.EFFECT_ADJUST_DISTRICT_BASE_YIELD_CHANGE=function(r,_,_,a,x,source)
+    local n=amount(a)
+    if not n or not a.YieldType or r.candidate.kind~="District" or not x.city or not x.plot then
+        issue(r,"district_base_yield_context_unknown",source);return
+    end
+    -- This is a flat district base yield, separate from GetAdjacencyYield.
+    add(r,"recurring",a.YieldType,n,source,x.city.id,x.plot.id)
+end
+local housing={"EFFECT_ADJUST_BUILDING_HOUSING","EFFECT_ADJUST_DISTRICT_HOUSING","EFFECT_ADJUST_IMPROVEMENT_HOUSING","EFFECT_ADJUST_POLICY_HOUSING"}
+local amenities={"EFFECT_ADJUST_CITY_ENTERTAINMENT","EFFECT_ADJUST_IMPROVEMENT_AMENITY","EFFECT_ADJUST_DISTRICT_AMENITY","EFFECT_ADJUST_POLICY_AMENITY"}
+-- @supports-effect EFFECT_ADJUST_BUILDING_HOUSING
+-- @supports-effect EFFECT_ADJUST_DISTRICT_HOUSING
+-- @supports-effect EFFECT_ADJUST_IMPROVEMENT_HOUSING
+-- @supports-effect EFFECT_ADJUST_POLICY_HOUSING
+-- @supports-effect EFFECT_ADJUST_CITY_ENTERTAINMENT
+-- @supports-effect EFFECT_ADJUST_IMPROVEMENT_AMENITY
+-- @supports-effect EFFECT_ADJUST_DISTRICT_AMENITY
+-- @supports-effect EFFECT_ADJUST_POLICY_AMENITY
+for _,kind in ipairs(housing) do effect[kind]=function(r,_,_,a,x,source)
+    local n=amount(a);if n then add(r,"metrics","HOUSING",n,source,x.city and x.city.id) else issue(r,"invalid_modifier_arguments",source) end
+end end
+for _,kind in ipairs(amenities) do effect[kind]=function(r,_,_,a,x,source)
+    local n=amount(a);if n then add(r,"metrics","AMENITIES",n,source,x.city and x.city.id) else issue(r,"invalid_modifier_arguments",source) end
+end end
+local function modifier(r,rules,s,id,origin,depth,visited,inheritedContext,allowedEffects)
+    if depth>12 or visited[id] then issue(r,"modifier_cycle_or_depth",origin,id);return end
+    local def=C.Row(rules,"Modifiers","ModifierId",id)
+    if not def then issue(r,"modifier_definition_missing",origin,id);return end
+    local dynamic=C.Row(rules,"DynamicModifiers","ModifierType",def.ModifierType)
+    if not dynamic then issue(r,"dynamic_modifier_missing",origin,id);return end
+    visited[id]=true
+    local a=C.Args(rules,"ModifierArguments","ModifierId",id)
+    local e=dynamic.EffectType
+    if e=="EFFECT_ADJUST_DISTRICT_YIELD_BASED_ON_ADJACENCY_BONUS"
+        or e=="EFFECT_ADJUST_CITY_APPEAL"
+        or e=="EFFECT_ADJUST_PLAYER_FREE_RESOURCE_IMPORT_EXTRACTION"
+        or e=="EFFECT_GRANT_PRODUCTION_IN_CITY"
+        or e=="EFFECT_ADJUST_CITY_GREATWORK_YIELD"
+        or e=="EFFECT_ADJUST_CITY_TOURISM"
+        or e=="EFFECT_ADJUST_CITY_YIELD_FROM_POWERED_BUILDING"
+        or e=="EFFECT_ADJUST_CITY_REQUIRED_POWER"
+        or e=="EFFECT_ADJUST_RESOURCE_POWER_PROVIDED_GOVERNOR"
+        or e=="EFFECT_ADJUST_CITY_EXTRA_ACCUMULATION_SPECIFIC_RESOURCE"
+        or e=="EFFECT_ADJUST_PLAYER_RESOURCE_ACCUMULATION_MODIFIER" then
+        local seen={}
+        for _,argument in ipairs(C.Rows(rules,"ModifierArguments","ModifierId",id)) do
+            if type(argument.Name)~="string" or seen[argument.Name] then
+                issue(r,"economic_modifier_arguments_ambiguous",id)
+                visited[id]=nil
+                return
+            end
+            seen[argument.Name]=true
+        end
+    end
+    local contexts={}
+    local ownerCity,ownerPlot=r._city,r._plot
+    if inheritedContext then ownerCity=inheritedContext.city;ownerPlot=inheritedContext.plot end
+    if dynamic.CollectionType=="COLLECTION_OWNER" then
+        if (e=="EFFECT_ADJUST_BUILDING_YIELD_CHANGE"
+            or e=="EFFECT_ADJUST_CITY_GREATWORK_YIELD" or e=="EFFECT_ADJUST_CITY_TOURISM"
+            or adjacencyEffects[e] or e=="EFFECT_ADJUST_DISTRICT_YIELD_BASED_ON_APPEAL")
+            and not inheritedContext
+            and (not ownerCity or playerRoot[r.candidate.kind]) then
+            for _,city in ipairs(cityContexts(s)) do contexts[#contexts+1]={snapshot=s,city=city} end
+        elseif e=="EFFECT_ADJUST_CITY_FREE_POWER" and not ownerCity and ownerPlot then
+            contexts[1]={snapshot=s,city=s.cities and s.cities[ownerPlot.cityID],plot=ownerPlot}
+        else contexts[1]={snapshot=s,city=ownerCity,plot=ownerPlot,
+            district=inheritedContext and inheritedContext.district} end
+    elseif dynamic.CollectionType=="COLLECTION_MAJOR_PLAYERS" then
+        -- The snapshot is deliberately limited to the decision player. The
+        -- collection's other subjects cannot be inferred from it.
+        issue(r,"major_player_collection_scope_unknown",id)
+    elseif dynamic.CollectionType=="COLLECTION_PLAYER_CAPITAL_CITY" then
+        local capital,uncertain
+        for _,city in ipairs(cityContexts(s)) do
+            if C.Flag(city.isCapital) then
+                if capital then uncertain=true;break end
+                capital=city
+            elseif city.isCapital==nil then uncertain=true end
+        end
+        if capital and not uncertain then contexts[1]={snapshot=s,city=capital}
+        else issue(r,"capital_city_context_unknown",id) end
+    elseif dynamic.CollectionType=="COLLECTION_PLAYER_CITIES" or dynamic.CollectionType=="COLLECTION_ALL_CITIES" then
+        for _,city in ipairs(cityContexts(s)) do contexts[#contexts+1]={snapshot=s,city=city,plot=r._plot} end
+        if dynamic.CollectionType=="COLLECTION_ALL_CITIES" then
+            issue(r,"all_cities_external_scope_unmodelled",id)
+        end
+    elseif (dynamic.CollectionType=="COLLECTION_CITY_DISTRICTS" or dynamic.CollectionType=="COLLECTION_PLAYER_DISTRICTS"
+        or (dynamic.CollectionType=="COLLECTION_ALL_DISTRICTS"
+            and e=="EFFECT_ADJUST_DISTRICT_YIELD_BASED_ON_ADJACENCY_BONUS"))
+        and (e=="EFFECT_ADJUST_DISTRICT_GREAT_PERSON_POINTS" or e=="EFFECT_ADJUST_DISTRICT_YIELD_CHANGE"
+            or e=="EFFECT_ADJUST_DISTRICT_YIELD_MODIFIER"
+            or e=="EFFECT_ADJUST_DISTRICT_TOURISM_CHANGE"
+            or e=="EFFECT_ADJUST_DISTRICT_YIELD_BASED_ON_ADJACENCY_BONUS") then
+        local cities
+        if dynamic.CollectionType=="COLLECTION_CITY_DISTRICTS" then
+            if ownerCity then cities={ownerCity}
+            else cities={};issue(r,"city_district_collection_scope_unknown",id) end
+        else cities=cityContexts(s) end
+        if dynamic.CollectionType=="COLLECTION_ALL_DISTRICTS" then
+            issue(r,"all_districts_external_scope_unmodelled",id)
+        end
+        for _,city in ipairs(cities) do
+            if type(city.districtInstances)~="table" then issue(r,"district_instances_unknown",id,city.id)
+            else
+                for _,district in ipairs(city.districtInstances) do
+                    if district.complete==nil or district.pillaged==nil then
+                        issue(r,"district_state_unknown",id,district.id)
+                    elseif C.Flag(district.complete) and not C.Flag(district.pillaged) and district.key then
+                        contexts[#contexts+1]={snapshot=s,city=city,district=district.key,instance=district,
+                            plot=s.plots and s.plots[district.plotID]}
+                    elseif C.Flag(district.complete) and not C.Flag(district.pillaged) then
+                        issue(r,"district_type_unknown",id,district.id)
+                    end
+                end
+            end
+        end
+    elseif dynamic.CollectionType=="COLLECTION_PLAYER_PLOT_YIELDS" or dynamic.CollectionType=="COLLECTION_CITY_PLOT_YIELDS"
+        or dynamic.CollectionType=="COLLECTION_SINGLE_PLOT_YIELDS" then
+        if dynamic.CollectionType=="COLLECTION_CITY_PLOT_YIELDS" and not ownerCity then
+            issue(r,"city_plot_collection_scope_unknown",id)
+        elseif dynamic.CollectionType=="COLLECTION_SINGLE_PLOT_YIELDS" and not ownerPlot then
+            issue(r,"single_plot_collection_scope_unknown",id)
+        else
+        for _,plot in pairs(s.plots or {}) do
+            if plot.owner==s.playerID and plot.visible
+                and (dynamic.CollectionType~="COLLECTION_CITY_PLOT_YIELDS" or plot.cityID==ownerCity.id)
+                and (dynamic.CollectionType~="COLLECTION_SINGLE_PLOT_YIELDS" or plot.id==ownerPlot.id) then
+                contexts[#contexts+1]={snapshot=s,city=s.cities[plot.cityID],plot=plot}
+            end
+        end
+        end
+        if s.capabilities and s.capabilities.allOwnedPlotsVisible~=true then issue(r,"plot_collection_incomplete",id) end
+    else issue(r,"unsupported_modifier_collection",id,dynamic.CollectionType)
+    end
+    for _,x in ipairs(contexts) do
+        local own=Q.Evaluate(rules,def.OwnerRequirementSetId,x,r)
+        local subject=Q.Evaluate(rules,def.SubjectRequirementSetId,x,r)
+        if own==nil or subject==nil then issue(r,"modifier_requirement_unknown",id)
+        elseif own and subject then
+            if e=="EFFECT_ATTACH_MODIFIER" then
+                if a.ModifierId then modifier(r,rules,s,a.ModifierId,id,depth+1,visited,x,allowedEffects)
+                else issue(r,"attached_modifier_missing",id) end
+            elseif allowedEffects and not allowedEffects[e] then issue(r,"preview_modifier_effect_deferred",id,e)
+            elseif effect[e] then effect[e](r,rules,s,a,x,id)
+            else issue(r,"unsupported_effect",id,e) end
+        end
+    end
+    visited[id]=nil
+end
+local function linkedModifiers(r,rules,s,link,field,key,allowedEffects)
+    for _,row in ipairs(C.Rows(rules,link,field,key)) do
+        local id=row.ModifierId or row.ModifierID
+        if id then modifier(r,rules,s,id,link..":"..key,0,{},nil,allowedEffects) end
+    end
+end
+local function afterPlotYields(r,c,plot,source)
+    if not plot or not plot.yields then issue(r,"plot_yields_missing",source);return end
+    local after=c.preview and c.preview.plotYieldsAfter
+    if not after then issue(r,"plot_after_preview_missing",source);return end
+    for _,key in ipairs(C.YIELDS) do
+        if C.Finite(after[key]) and C.Finite(plot.yields[key]) then
+            local n=after[key]-plot.yields[key]
+            if plot.worked and plot.worked>0 then add(r,"recurring",key,n*plot.worked,source,plot.cityID,plot.id)
+            else add(r,"metrics",key.."_UNWORKED_POTENTIAL",n,source,plot.cityID,plot.id) end
+        else issue(r,"plot_yield_channel_missing",source,key) end
+    end
+end
+local tourismSourceYield={TOURISMSOURCE_CULTURE="YIELD_CULTURE",
+    TOURISMSOURCE_FAITH="YIELD_FAITH",TOURISMSOURCE_FOOD="YIELD_FOOD"}
+local function improvementTourism(r,rules,s,c,plot,improvementType,direction)
+    if plot.visible~=true or plot.owner~=s.playerID then
+        issue(r,"improvement_tourism_plot_scope_unknown",c.kind,c.plotID)
+        return
+    end
+    for _,rule in ipairs(C.Rows(rules,"Improvement_Tourism","ImprovementType",improvementType)) do
+        local scale=tonumber(rule.ScalingFactor)
+        local sourceType=rule.TourismSource
+        local yieldType=tourismSourceYield[sourceType]
+        if not C.Finite(scale) or scale<0 or scale~=math.floor(scale)
+            or (not yieldType and sourceType~="TOURISMSOURCE_APPEAL") then
+            issue(r,"improvement_tourism_rule_invalid",improvementType,sourceType)
+        else
+            local unlocked=hasUnlock(s,rule)
+            local details={direction=direction,improvementType=improvementType,
+                plotID=plot.id,cityID=plot.cityID,tourismSource=sourceType,
+                rawScalingFactor=scale,prereqTech=rule.PrereqTech,
+                prereqCivic=rule.PrereqCivic,
+                prerequisiteStatus=unlocked==true and "met"
+                    or unlocked==false and "not_met" or "unknown"}
+            if yieldType then
+                details.sourceYieldType=yieldType
+                if C.Finite(plot.yields and plot.yields[yieldType]) then
+                    details.currentPlotYield=plot.yields[yieldType]
+                end
+                local after=c.preview and c.preview.plotYieldsAfter
+                if direction==1 and C.Finite(after and after[yieldType]) then
+                    details.unverifiedPreviewAfterYield=after[yieldType]
+                end
+            elseif C.Finite(plot.appeal) then
+                details.currentPreBuildAppeal=plot.appeal
+            end
+            -- The source can change with the improvement, prerequisite unlocks,
+            -- modifiers and appeal. Preserve the rule without claiming tourism.
+            potential(r,"improvement_tourism_rule","Improvement_Tourism:"..improvementType,
+                details,"improvement_tourism_settlement_unverified")
+        end
+    end
+end
+local function improvement(r,rules,s,c,row)
+    local plot=r._plot
+    if not plot then issue(r,"plot_required",c.kind,c.key);return end
+    local old=plot.improvement and C.Row(rules,"Improvements","ImprovementType",plot.improvement)
+    local source="Improvement:"..c.key
+    improvementTourism(r,rules,s,c,plot,c.key,1)
+    if old then improvementTourism(r,rules,s,c,plot,old.ImprovementType,-1) end
+    if c.preview and c.preview.plotYieldsAfter then afterPlotYields(r,c,plot,source)
+    else
+        local delta={};local function sum(imp,factor)
+            if not imp then return end
+            for _,y in ipairs(C.Rows(rules,"Improvement_YieldChanges","ImprovementType",imp.ImprovementType)) do
+                local n=tonumber(y.YieldChange)
+                if C.Finite(n) and type(y.YieldType)=="string" then C.Add(delta,y.YieldType,n*factor)
+                else issue(r,"invalid_rule_amount","Improvement_YieldChanges",imp.ImprovementType) end
+            end
+            for _,y in ipairs(C.Rows(rules,"Improvement_BonusYieldChanges","ImprovementType",imp.ImprovementType)) do
+                local enabled=hasUnlock(s,y)
+                if enabled==nil then issue(r,"unlock_state_unknown","Improvement_BonusYieldChanges",imp.ImprovementType)
+                elseif enabled then
+                    local n=tonumber(y.BonusYieldChange)
+                    if C.Finite(n) and type(y.YieldType)=="string" then C.Add(delta,y.YieldType,n*factor)
+                    else issue(r,"invalid_rule_amount","Improvement_BonusYieldChanges",imp.ImprovementType) end
+                end
+            end
+        end
+        sum(row,1);sum(old,-1)
+        for _,key in ipairs(C.Keys(delta)) do
+            local n=delta[key]
+            if plot.worked and plot.worked>0 then add(r,"recurring",key,n*plot.worked,source..":table",plot.cityID,plot.id)
+            else add(r,"metrics",key.."_UNWORKED_POTENTIAL",n,source..":table",plot.cityID,plot.id) end
+        end
+        issue(r,"improvement_dynamic_yields_unresolved",source)
+    end
+    if old and old.Housing~=nil then
+        local housing=tonumber(old.Housing)
+        local tiles=old.TilesRequired==nil and 1 or tonumber(old.TilesRequired)
+        if C.Finite(housing) and C.Finite(tiles) and tiles>0 then
+            add(r,"metrics","HOUSING",-housing/tiles,source..":replace",plot.cityID)
+        else issue(r,"old_improvement_housing_unknown",source,old.ImprovementType) end
+    end
+    staticRow(r,rules,"Improvements","ImprovementType",c.key,plot.cityID)
+    if plot.resource and plot.resource~=false then
+        local resource=C.Row(rules,"Resources","ResourceType",plot.resource)
+        if resource and resource.ResourceClassType=="RESOURCECLASS_LUXURY" then issue(r,"luxury_distribution_unresolved",source,plot.resource) end
+        if resource and resource.ResourceClassType=="RESOURCECLASS_STRATEGIC" then issue(r,"strategic_extraction_unresolved",source,plot.resource) end
+    elseif plot.resource==nil then issue(r,"resource_visibility_unknown",source) end
+    if c.parameters and c.parameters.clearFeature then issue(r,"feature_removal_yield_unresolved",source) end
+    if not c.preview or not c.preview.plotYieldsAfter then
+        if #C.Rows(rules,"Improvement_Adjacencies","ImprovementType",c.key)>0 then issue(r,"improvement_adjacency_unresolved",source) end
+    end
+end
+local function district(r,rules,s,c,row)
+    local city,plot=r._city,r._plot
+    if not city or not plot then issue(r,"city_and_plot_required",c.kind,c.key);return end
+    staticRow(r,rules,"Districts","DistrictType",c.key,city.id)
+    points(r,rules,"District_GreatPersonPoints","DistrictType",c.key,city.id)
+    local preview=c.preview and c.preview.adjacency
+    if preview then
+        for _,key in ipairs(C.YIELDS) do
+            if C.Finite(preview[key]) then add(r,"recurring",key,preview[key],"district_adjacency_preview:"..c.key,city.id,plot.id)
+            else issue(r,"district_adjacency_channel_missing",c.key,key) end
+        end
+    else issue(r,"district_adjacency_preview_missing",c.key) end
+    if plot.worked and plot.worked>0 then
+        for _,key in ipairs(C.YIELDS) do
+            if C.Finite(plot.yields and plot.yields[key]) then add(r,"recurring",key,-plot.yields[key]*plot.worked,"district_occupation:"..c.key,city.id,plot.id)
+            else issue(r,"district_occupation_yield_unknown",c.key,key) end
+        end
+    elseif plot.worked==nil then issue(r,"plot_worker_count_unknown",c.key,plot.id) end
+    if #C.Rows(rules,"District_Adjacencies","DistrictType",c.key)>0 and not preview then issue(r,"adjacency_rules_unresolved",c.key) end
+    if c.parameters and c.parameters.replacesDistrict then issue(r,"district_replacement_unresolved",c.key) end
+end
+local function building(r,rules,s,c,row)
+    local city=r._city
+    if not city then issue(r,"city_required",c.kind,c.key);return end
+    local source="Building:"..c.key
+    local preview=c.preview and c.preview.buildingYields
+    if preview then
+        local any=false;for _,key in ipairs(C.YIELDS) do if C.Finite(preview[key]) then any=true;break end end
+        if not any then preview=nil end
+    end
+    if preview then
+        for _,key in ipairs(C.YIELDS) do
+            if C.Finite(preview[key]) then add(r,"recurring",key,preview[key],source..":potential",city.id)
+            else issue(r,"building_yield_channel_missing",source,key) end
+        end
+    else
+        tableYields(r,rules,"Building_YieldChanges","BuildingType",c.key,"YieldChange",city.id)
+        for _,x in ipairs(C.Rows(rules,"Building_YieldsPerEra","BuildingType",c.key)) do
+            if s.player and C.Finite(s.player.eraIndex) then
+                local n=tonumber(x.YieldChange)
+                if C.Finite(n) and type(x.YieldType)=="string" then
+                    add(r,"recurring",x.YieldType,n*s.player.eraIndex,"Building_YieldsPerEra:"..c.key,city.id)
+                else issue(r,"invalid_rule_amount","Building_YieldsPerEra",c.key) end
+            else issue(r,"era_index_unknown",source) end
+        end
+        if #C.Rows(rules,"Building_YieldChangesBonusWithPower","BuildingType",c.key)>0 then
+            local xp=C.Row(rules,"Buildings_XP2","BuildingType",c.key)
+            local rawNeed=xp and xp.RequiredPower
+            local need=rawNeed==nil and 0 or tonumber(rawNeed)
+            if not C.Finite(need) or need<0 then
+                issue(r,"building_required_power_rule_invalid",source);need=nil
+            end
+            if need~=nil and C.Finite(city.powerSupply) and C.Finite(city.powerRequired)
+                and city.powerSupply>=city.powerRequired+need then
+                tableYields(r,rules,"Building_YieldChangesBonusWithPower","BuildingType",c.key,"YieldChange",city.id)
+            else issue(r,"future_power_unknown",source) end
+        end
+        issue(r,"building_dynamic_yields_unresolved",source)
+    end
+    staticRow(r,rules,"Buildings","BuildingType",c.key,city.id)
+    points(r,rules,"Building_GreatPersonPoints","BuildingType",c.key,city.id)
+    if row.RegionalRange~=nil then
+        local range=tonumber(row.RegionalRange)
+        if not C.Finite(range) or range<0 then issue(r,"regional_range_rule_invalid",source)
+        elseif range>0 then issue(r,"regional_coverage_unresolved",source) end
+    end
+    if row.CitizenSlots~=nil then
+        local slots=tonumber(row.CitizenSlots)
+        if C.Finite(slots) and slots>0 then issue(r,"future_citizen_assignment_unresolved",source) end
+    end
+    if c.kind=="Wonder" then issue(r,"wonder_race_and_unique_effects_unresolved",source) end
+end
+local function project(r,rules,s,c,row)
+    -- Recompute consumed assets from the snapshot. Never trust a copied quote
+    -- if the corresponding building is no longer proven to be present.
+    r.costs.buildingConsumption=nil
+    local city=r._city;if not city then issue(r,"city_required",c.kind,c.key);return end
+    local consumed=C.Rows(rules,"Project_BuildingCosts","ProjectType",c.key)
+    if #consumed>0 then
+        local active,unread={},false
+        for _,rule in ipairs(consumed) do
+            local building=rule.ConsumedBuildingType
+            if type(building)~="string" or not city.buildings then
+                unread=true
+            elseif city.buildings[building]==true then
+                active[#active+1]=building
+            elseif city.buildings[building]~=false then
+                unread=true
+            end
+        end
+        if #active==1 and not unread then
+            local building=active[1]
+            r.costs.buildingConsumption={[building]=1}
+            local built=C.Row(rules,"Buildings","BuildingType",building)
+            if built and C.Finite(tonumber(built.Maintenance)) then
+                potential(r,"removed_building_maintenance_saving","Buildings:"..building,
+                    {amount=tonumber(built.Maintenance),cityID=city.id},
+                    "project_consumed_building_effects_unresolved")
+            end
+            for _,yieldRow in ipairs(C.Rows(rules,"Building_YieldChanges","BuildingType",building)) do
+                local amount=tonumber(yieldRow.YieldChange)
+                if C.Finite(amount) and type(yieldRow.YieldType)=="string" then
+                    potential(r,"removed_building_base_yield_loss","Building_YieldChanges:"..building,
+                        {yieldType=yieldRow.YieldType,amount=-amount,cityID=city.id},
+                        "project_consumed_building_effects_unresolved")
+                end
+            end
+            issue(r,"project_consumed_building_effects_unresolved",c.key,building)
+            issue(r,"project_consumed_building_timing_unknown",c.key,building)
+        elseif #active==0 and not unread and city.buildingsComplete==true then
+            issue(r,"project_consumed_building_not_owned",c.key)
+        else
+            issue(r,"project_consumed_building_ambiguous",c.key)
+        end
+    end
+    for _,y in ipairs(C.Rows(rules,"Project_YieldConversions","ProjectType",c.key)) do
+        local pct=tonumber(y.PercentOfProductionRate)
+        if pct and city.production then add(r,"duringConstruction",y.YieldType,city.production*pct/100,"Project_YieldConversions:"..c.key,city.id)
+        else issue(r,"project_conversion_unknown",c.key,y.YieldType) end
+    end
+    local projectPoints=C.Rows(rules,"Project_GreatPersonPoints","ProjectType",c.key)
+    if #projectPoints>0 then
+        r.unlocks=r.unlocks or {}
+        for _,rule in ipairs(projectPoints) do
+            local base=tonumber(rule.Points)
+            if type(rule.GreatPersonClassType)=="string" and C.Finite(base) then
+                add(r,"metrics",rule.GreatPersonClassType.."_POINTS_BASE_RULE_POTENTIAL",base,
+                    "Project_GreatPersonPoints:"..c.key,city.id)
+                r.unlocks[#r.unlocks+1]={kind="ProjectGreatPersonPoints",
+                    key=rule.GreatPersonClassType,status="progression_and_timing_unverified",
+                    baseRulePoints=base,progressionModel=rule.PointProgressionModel,
+                    progressionParam1=tonumber(rule.PointProgressionParam1)}
+            else issue(r,"project_great_person_rule_invalid",c.key) end
+        end
+        issue(r,"project_great_person_point_timing_unresolved",c.key)
+    end
+    local xp=C.Row(rules,"Projects_XP2","ProjectType",c.key)
+    if xp and xp.CreateBuilding then
+        r.unlocks=r.unlocks or {}
+        r.unlocks[#r.unlocks+1]={kind="ProjectCreatedBuilding",key=xp.CreateBuilding,
+            status="potential_after_completion"}
+        issue(r,"project_created_building_unresolved",c.key,xp.CreateBuilding)
+    end
+    if row.AmenitiesWhileActive~=nil then
+        local n=tonumber(row.AmenitiesWhileActive)
+        if C.Finite(n) then add(r,"metrics","AMENITIES_DURING_CONSTRUCTION",n,"Projects:"..c.key,city.id)
+        else issue(r,"project_active_amenities_unknown",c.key) end
+    end
+end
+local function unlocks(r,rules,c)
+    local field=c.kind=="Technology" and "PrereqTech" or "PrereqCivic"
+    local families={{"Buildings","BuildingType"},{"Districts","DistrictType"},{"Improvements","ImprovementType"},
+        {"Projects","ProjectType"},{"Units","UnitType"},{"Policies","PolicyType"}}
+    r.unlocks={}
+    for _,spec in ipairs(families) do for _,row in ipairs(C.Rows(rules,spec[1],field,c.key)) do
+        r.unlocks[#r.unlocks+1]={kind=spec[1],key=row[spec[2]],status="potential_not_built"}
+    end end
+    table.sort(r.unlocks,function(a,b) if a.kind==b.kind then return a.key<b.key end;return a.kind<b.kind end)
+end
+local function replaceModifierRoot(r,rules,s,c,link,field)
+    local previous=c.parameters and c.parameters.replaces
+    if previous then
+        local family=roots[c.kind]
+        if not family or not C.Row(rules,family[1],field,previous) then
+            issue(r,"replacement_rule_unknown",c.kind,previous);return
+        end
+        local player=s.player or {}
+        local active
+        if c.kind=="Government" then
+            if player.government==previous then active=true
+            elseif player.governmentReadComplete==true or type(player.government)=="string" then
+                active=false
+            end
+        elseif c.kind=="Policy" then
+            if player.policies and player.policies[previous]==true then active=true end
+            for _,slot in ipairs(player.policySlots or {}) do
+                if slot.policy==previous then active=true;break end
+            end
+            if active==nil and player.policySlotsComplete==true then active=false end
+        end
+        if active==false then issue(r,"replacement_not_active",c.kind,previous);return end
+        if active~=true then issue(r,"replacement_state_unknown",c.kind,previous);return end
+        local before={};local list=r.breakdown
+        r.breakdown=before
+        local oldrec,oldone,oldmetrics=r.delta.recurring,r.delta.oneTime,r.delta.metrics
+        local oldByCity,oldByPlot=r.delta.byCity,r.delta.byPlot
+        r.delta.recurring={};r.delta.oneTime={};r.delta.metrics={}
+        r.delta.byCity={};r.delta.byPlot={}
+        r._replacementBaseline=true
+        linkedModifiers(r,rules,s,link,field,previous)
+        r._replacementBaseline=nil
+        local drec,dmetrics=r.delta.recurring,r.delta.metrics
+        local dcity,dplot=r.delta.byCity,r.delta.byPlot
+        r.delta.recurring=oldrec;r.delta.oneTime=oldone;r.delta.metrics=oldmetrics
+        r.delta.byCity=oldByCity;r.delta.byPlot=oldByPlot;r.breakdown=list
+        for k,n in pairs(drec) do add(r,"recurring",k,-n,"replaced:"..previous) end
+        for k,n in pairs(dmetrics) do add(r,"metrics",k,-n,"replaced:"..previous) end
+        for id,parts in pairs(dcity) do
+            local target=r.delta.byCity[id] or {};r.delta.byCity[id]=target
+            for bucket,values in pairs(parts) do
+                target[bucket]=target[bucket] or {};C.Merge(target[bucket],values,-1)
+            end
+        end
+        for id,parts in pairs(dplot) do
+            local target=r.delta.byPlot[id] or {};r.delta.byPlot[id]=target
+            for bucket,values in pairs(parts) do
+                target[bucket]=target[bucket] or {};C.Merge(target[bucket],values,-1)
+            end
+        end
+    elseif c.kind=="Policy" or c.kind=="Government" then issue(r,"replacement_not_specified",c.kind,c.key) end
+end
+local function integer(n) return C.Finite(n) and n>=0 and n==math.floor(n) end
+local function citizenSource(r,s,c)
+    local from=c.parameters and c.parameters.fromPlotID
+    if from==nil then issue(r,"citizen_origin_unknown",c.key);return nil end
+    local old=s.plots and s.plots[from]
+    if not old or old.visible~=true or old.owner~=s.playerID or old.cityID~=c.cityID then
+        issue(r,"citizen_origin_not_visible_same_city",c.key,from);return nil
+    end
+    if old.district and old.district~=false then
+        issue(r,"specialist_or_city_center_source_unmodelled",c.key,from);return nil
+    end
+    if not integer(old.worked) or old.worked<1 then
+        issue(r,"citizen_origin_worker_unknown",c.key,from);return nil
+    end
+    return old
+end
+local function citizenPlotYields(r,plot,source)
+    local out={}
+    if not plot or type(plot.yields)~="table" then issue(r,"citizen_yields_unknown",source);return nil end
+    for _,key in ipairs(C.YIELDS) do
+        if C.Finite(plot.yields[key]) then out[key]=plot.yields[key]
+        else issue(r,"citizen_yield_unknown",source,key) end
+    end
+    return out
+end
+local function population(r,s,c)
+    local plot=r._plot
+    if not plot or plot.visible~=true or plot.owner~=s.playerID or plot.cityID~=c.cityID then
+        issue(r,"citizen_destination_not_visible_same_city",c.key,c.plotID);return
+    end
+    local from=citizenSource(r,s,c)
+    if c.parameters and c.parameters.fromPlotID==c.plotID then
+        issue(r,"citizen_source_equals_destination",c.key,c.plotID);return
+    end
+    local specialist=c.key=="ASSIGN_SPECIALIST"
+    if specialist then
+        local params,preview=c.parameters or {},c.preview or {}
+        if type(params.districtType)~="string" or plot.district~=params.districtType then
+            issue(r,"specialist_district_unverified",c.key,c.plotID);return
+        end
+        if params.capacityStatus~="static_rules_only" then
+            issue(r,"specialist_capacity_unknown",c.key,c.plotID);return
+        end
+        if not integer(params.occupiedSpecialists) or not integer(params.staticCapacity) then
+            issue(r,"specialist_capacity_unknown",c.key,c.plotID);return
+        end
+        if params.occupiedSpecialists>=params.staticCapacity then
+            issue(r,"specialist_slot_full",c.key,c.plotID);return
+        end
+        if preview.districtPillageStatus~=nil then
+            issue(r,"specialist_district_pillage_unverified",c.key,c.plotID);return
+        end
+        if preview.ruleStatus~="static_components_only" or type(preview.ruleYields)~="table"
+            or type(preview.ruleGreatPersonPoints)~="table" then
+            issue(r,"specialist_rule_yields_unknown",c.key,c.plotID);return
+        end
+        -- A specialist's yield is a district/building rule result, not the
+        -- district plot's ordinary GetYield reading.
+        if not from then
+            for key,n in pairs(preview.ruleYields) do
+                if six[key] and C.Finite(n) then
+                    add(r,"metrics",key.."_SPECIALIST_ASSIGNMENT_POTENTIAL",n,"specialist_rule_preview",c.cityID,c.plotID)
+                else issue(r,"specialist_rule_yield_invalid",c.key,key) end
+            end
+            for class,n in pairs(preview.ruleGreatPersonPoints) do
+                if type(class)=="string" and class:match("^GREAT_PERSON_CLASS_[A-Z0-9_]+$") and C.Finite(n) then
+                    add(r,"metrics",class.."_POINTS_SPECIALIST_ASSIGNMENT_POTENTIAL",n,
+                        "specialist_rule_preview",c.cityID,c.plotID)
+                else issue(r,"specialist_rule_points_invalid",c.key,class) end
+            end
+            return
+        end
+        local old=citizenPlotYields(r,from,"citizen_origin:"..tostring(from.id))
+        if not old then return end
+        for key,n in pairs(preview.ruleYields) do
+            if not six[key] or not C.Finite(n) then issue(r,"specialist_rule_yield_invalid",c.key,key) end
+        end
+        for _,key in ipairs(C.YIELDS) do
+            local target=preview.ruleYields[key] or 0
+            if old[key]~=nil and C.Finite(target) then
+                add(r,"recurring",key,target,"specialist_rule_preview",c.cityID,c.plotID)
+                add(r,"recurring",key,-old[key],"citizen_reassignment:origin",c.cityID,from.id)
+            else issue(r,"specialist_reassignment_channel_unknown",c.key,key) end
+        end
+        for class,n in pairs(preview.ruleGreatPersonPoints) do
+            if type(class)=="string" and class:match("^GREAT_PERSON_CLASS_[A-Z0-9_]+$") and C.Finite(n) then
+                add(r,"recurring",class.."_POINTS",n,"specialist_rule_preview",c.cityID,c.plotID)
+            else issue(r,"specialist_rule_points_invalid",c.key,class) end
+        end
+        issue(r,"specialist_dynamic_modifiers_unverified",c.key)
+        return
+    end
+    if plot.district and plot.district~=false then
+        issue(r,"district_plot_requires_specialist_candidate",c.key,c.plotID);return
+    end
+    if not integer(plot.worked) then issue(r,"citizen_destination_worker_unknown",c.key,c.plotID);return end
+    if plot.worked>0 then issue(r,"citizen_destination_occupied",c.key,c.plotID);return end
+    local after=citizenPlotYields(r,plot,"citizen_destination:"..tostring(plot.id))
+    if not after then return end
+    if not from then
+        for key,n in pairs(after) do add(r,"metrics",key.."_ASSIGNMENT_POTENTIAL",n,"citizen_destination",c.cityID,c.plotID) end
+        return
+    end
+    local before=citizenPlotYields(r,from,"citizen_origin:"..tostring(from.id))
+    if not before then return end
+    for _,key in ipairs(C.YIELDS) do
+        if after[key]~=nil and before[key]~=nil then
+            add(r,"recurring",key,after[key],"citizen_reassignment:destination",c.cityID,plot.id)
+            add(r,"recurring",key,-before[key],"citizen_reassignment:origin",c.cityID,from.id)
+        end
+    end
+    issue(r,"citizen_food_and_growth_response_unverified",c.key)
+end
+local function greatPersonCost(r,rules,s,c,row)
+    local mode=c.parameters and c.parameters.acquisition
+    if mode~="RECRUIT" and mode~="GOLD" and mode~="FAITH" then
+        issue(r,"great_person_acquisition_unknown",c.key);return
+    end
+    r.timing.completionTurns=0
+    local class=row.GreatPersonClassType
+    if type(class)~="string" then issue(r,"great_person_class_unknown",c.key);return end
+    local definition=C.Row(rules,"GreatPersonClasses","GreatPersonClassType",class)
+    if c.parameters.classID~=nil and definition and definition.Index~=nil
+        and c.parameters.classID~=definition.Index then
+        issue(r,"great_person_class_mismatch",c.key);return
+    end
+    local observed=s.player and s.player.greatPersonPoints and s.player.greatPersonPoints[class]
+    if observed and C.Finite(observed.total) then
+        r.baseline.greatPersonPoints={[class]=observed.total}
+    end
+    if mode=="RECRUIT" then
+        local quote=c.preview and c.preview.recruitPointsCost
+        if C.Finite(quote) and quote>=0 then r.costs[class.."_POINTS"]=quote
+        else issue(r,"great_person_points_cost_unknown",c.key,class) end
+    else
+        local currency=mode=="GOLD" and "YIELD_GOLD" or "YIELD_FAITH"
+        if not C.Finite(r.costs[currency]) or r.costs[currency]<0 then
+            issue(r,"great_person_patronage_quote_unknown",c.key,currency)
+        end
+    end
+end
+local function routeYields(r,yields,source,cityID,factor,missing)
+    if type(yields)~="table" then issue(r,missing,source);return end
+    for _,key in ipairs(C.YIELDS) do
+        if C.Finite(yields[key]) then add(r,"recurring",key,yields[key]*factor,source,cityID)
+        else issue(r,"trade_route_yield_unknown",source,key) end
+    end
+end
+local function routeBranchYields(origin,destination,ownDestination)
+    if type(origin)~="table" or (ownDestination and type(destination)~="table") then return nil end
+    local combined={}
+    for _,key in ipairs(C.YIELDS) do
+        local first=origin[key]
+        local second=ownDestination and destination[key] or 0
+        if not C.Finite(first) or not C.Finite(second) then return nil end
+        combined[key]=first+second
+    end
+    return combined
+end
+local function replacedRoute(r,s,c)
+    local params=c.parameters or {}
+    local ref=params.replacesRouteIndex or params.replacesRoute
+    if ref==nil then return nil,false end
+    local routes=r._city and r._city.routes
+    if type(routes)~="table" then issue(r,"old_trade_route_snapshot_unknown",c.key);return nil,true end
+    if type(ref)=="number" then
+        if integer(ref) and ref>=1 and routes[ref] then return routes[ref],true end
+    elseif type(ref)=="string" then
+        local found
+        for _,route in ipairs(routes) do if route.routeKey==ref then
+            if found then issue(r,"old_trade_route_ambiguous",c.key,ref);return nil,true end
+            found=route
+        end end
+        if found then return found,true end
+    elseif type(ref)=="table" then
+        local found
+        for _,route in ipairs(routes) do
+            local same=ref.DestinationCityPlayer~=nil and ref.DestinationCityID~=nil
+                and route.DestinationCityPlayer==ref.DestinationCityPlayer
+                and route.DestinationCityID==ref.DestinationCityID
+            if ref.routeID~=nil then same=route.routeID==ref.routeID end
+            if same then
+                if found then issue(r,"old_trade_route_ambiguous",c.key);return nil,true end
+                found=route
+            end
+        end
+        if found then return found,true end
+    end
+    issue(r,"old_trade_route_not_found",c.key);return nil,true
+end
+local function districtTradeRules(r,rules,s,c)
+    local params=c.parameters or {}
+    local origin=r._city
+    local rows=rules.District_TradeRouteYields
+    if type(rows)~="table" then issue(r,"district_trade_route_rules_unavailable",c.key);return end
+    if type(params.destinationOwner)~="number" then
+        issue(r,"district_trade_route_destination_owner_unknown",c.key);return
+    end
+    local destinationIsOwn=params.destinationOwner==s.playerID
+    local destination=destinationIsOwn and s.cities and s.cities[params.destinationCityID]
+    local function observedCity(city,field,branch)
+        if not city or city.districtsComplete~=true or type(city.districtInstances)~="table" then
+            issue(r,"district_trade_route_districts_incomplete",c.key,branch);return
+        end
+        for _,instance in ipairs(city.districtInstances) do
+            if instance.complete==true and instance.pillaged==false then
+                for _,rule in ipairs(rows) do
+                    if rule.DistrictType==instance.key then
+                        local originAmount=tonumber(rule.YieldChangeAsOrigin)
+                        local domesticAmount=tonumber(rule.YieldChangeAsDomesticDestination)
+                        local internationalAmount=tonumber(rule.YieldChangeAsInternationalDestination)
+                        local selected=tonumber(rule[field])
+                        if type(rule.DistrictType)~="string" or not six[rule.YieldType]
+                            or not C.Finite(originAmount) or not C.Finite(domesticAmount)
+                            or not C.Finite(internationalAmount) or not C.Finite(selected) then
+                            issue(r,"district_trade_route_rule_invalid",c.key,rule.DistrictType)
+                        elseif selected~=0 then
+                            potential(r,"district_trade_route_base_rule",
+                                "District_TradeRouteYields:"..rule.DistrictType..":"..rule.YieldType,
+                                {branch=branch,sourceCityID=city.id,beneficiaryCityID=c.cityID,
+                                districtType=rule.DistrictType,districtPlotID=instance.plotID,
+                                yieldType=rule.YieldType,rawAmount=selected,
+                                rawOriginAmount=originAmount,
+                                rawDomesticDestinationAmount=domesticAmount,
+                                rawInternationalDestinationAmount=internationalAmount,
+                                districtState="observed_complete_nonpillaged"},
+                                "trade_route_base_rule_already_in_preview")
+                        end
+                    end
+                end
+            elseif instance.complete==nil or (instance.complete==true and instance.pillaged==nil) then
+                issue(r,"district_trade_route_district_state_unknown",c.key,instance.key)
+            end
+        end
+    end
+    observedCity(origin,"YieldChangeAsOrigin","origin")
+    if destinationIsOwn then
+        observedCity(destination,"YieldChangeAsDomesticDestination","domestic_destination")
+    else
+        -- A visible foreign center does not reveal all of that city's
+        -- districts. Export rules as possibilities, never as active yields.
+        issue(r,"district_trade_route_foreign_districts_unknown",c.key)
+        for _,rule in ipairs(rows) do
+            local originAmount=tonumber(rule.YieldChangeAsOrigin)
+            local domesticAmount=tonumber(rule.YieldChangeAsDomesticDestination)
+            local internationalAmount=tonumber(rule.YieldChangeAsInternationalDestination)
+            if type(rule.DistrictType)~="string" or not six[rule.YieldType]
+                or not C.Finite(originAmount) or not C.Finite(domesticAmount)
+                or not C.Finite(internationalAmount) then
+                issue(r,"district_trade_route_rule_invalid",c.key,rule.DistrictType)
+            elseif internationalAmount~=0 then
+                potential(r,"district_trade_route_possible_foreign_rule",
+                    "District_TradeRouteYields:"..rule.DistrictType..":"..rule.YieldType,
+                    {branch="international_destination",beneficiaryCityID=c.cityID,
+                    districtType=rule.DistrictType,yieldType=rule.YieldType,
+                    rawAmount=internationalAmount,rawOriginAmount=originAmount,
+                    rawDomesticDestinationAmount=domesticAmount,
+                    rawInternationalDestinationAmount=internationalAmount,
+                    districtState="foreign_district_state_unknown"},
+                    "trade_route_foreign_rule_application_unknown")
+            end
+        end
+    end
+end
+local function tradeRoute(r,rules,s,c)
+    if not r._city then issue(r,"trade_route_origin_city_unknown",c.key);return end
+    local params,preview=c.parameters or {},c.preview or {}
+    districtTradeRules(r,rules,s,c)
+    routeYields(r,preview.originYields,"trade_route_potential:origin:"..c.key,c.cityID,1,
+        "trade_route_preview_missing")
+    if params.destinationOwner==s.playerID then
+        if s.cities and s.cities[params.destinationCityID] then
+            routeYields(r,preview.destinationYields,"trade_route_potential:destination:"..c.key,
+                params.destinationCityID,1,"trade_route_destination_yield_unknown")
+        else issue(r,"trade_route_own_destination_unknown",c.key,params.destinationCityID) end
+    elseif params.destinationOwner==nil then issue(r,"trade_route_destination_owner_unknown",c.key) end
+    local old,requested=replacedRoute(r,s,c)
+    if requested then
+        if old then
+            if old.OriginCityID~=c.cityID or (old.OriginCityPlayer~=nil and old.OriginCityPlayer~=s.playerID) then
+                issue(r,"old_trade_route_origin_mismatch",c.key)
+            else
+                routeYields(r,old.originYields,"trade_route_replaced:origin:"..c.key,c.cityID,-1,
+                    "old_trade_route_yield_unknown")
+                if old.DestinationCityPlayer==s.playerID then
+                    if s.cities and s.cities[old.DestinationCityID] then
+                        routeYields(r,old.destinationYields,"trade_route_replaced:destination:"..c.key,
+                            old.DestinationCityID,-1,"old_trade_route_destination_yield_unknown")
+                    else issue(r,"old_trade_route_own_destination_unknown",c.key) end
+                end
+                if integer(old.remainingTurns) then r.timing.replacedRouteRemainingTurns=old.remainingTurns
+                else issue(r,"old_trade_route_remaining_duration_unknown",c.key) end
+            end
+        end
+    end
+    if integer(preview.durationTurns) and preview.durationTurns>0 then
+        r.timing.durationTurns=preview.durationTurns
+    else issue(r,"trade_route_duration_unknown",c.key) end
+    if requested and old and r.timing.durationTurns and integer(old.remainingTurns)
+        and old.remainingTurns>=0 and old.OriginCityID==c.cityID
+        and (old.OriginCityPlayer==nil or old.OriginCityPlayer==s.playerID) then
+        local newOwn=params.destinationOwner==s.playerID
+        local oldOwn=old.DestinationCityPlayer==s.playerID
+        local newYields=routeBranchYields(preview.originYields,preview.destinationYields,newOwn)
+        local oldYields=routeBranchYields(old.originYields,old.destinationYields,oldOwn)
+        if newYields and oldYields then
+            r.timing.routeBranch={newYields=newYields,oldYields=oldYields,
+                newDurationTurns=r.timing.durationTurns,oldRemainingTurns=old.remainingTurns}
+        else issue(r,"route_replacement_branch_yields_unknown",c.key) end
+    end
+end
+local function envoy(r,rules,s,c)
+    local prior=c.baseline and c.baseline.tokens
+    if not integer(prior) then issue(r,"envoy_visible_count_unknown",c.key);return end
+    if not r.costs or r.costs.ENVOY~=1 then issue(r,"envoy_spend_unknown",c.key);return end
+    local afterMinimum=prior+1
+    add(r,"metrics","ENVOYS_AT_CITY_STATE_MINIMUM",1,"envoy:"..c.key)
+    local thresholds={}
+    for _,requirement in ipairs(rules.Requirements or {}) do
+        if requirement.RequirementType=="REQUIREMENT_PLAYER_HAS_GIVEN_INFLUENCE_TOKENS" then
+            local args=C.Args(rules,"RequirementArguments","RequirementId",requirement.RequirementId)
+            local n=tonumber(args.MinimumTokens)
+            if integer(n) and n>0 then thresholds[n]=true end
+        end
+    end
+    if next(thresholds)==nil then issue(r,"envoy_threshold_rules_unavailable",c.key) end
+    r.unlocks=r.unlocks or {}
+    for _,n in ipairs(C.Keys(thresholds)) do
+        if prior<n and afterMinimum>=n then
+            add(r,"metrics","ENVOY_THRESHOLD_"..n.."_MINIMUM",1,"envoy_rule:"..c.key)
+            r.unlocks[#r.unlocks+1]={kind="EnvoyTier",key=tostring(n),status="minimum_if_action_succeeds"}
+        end
+    end
+    local state=c.baseline or {}
+    if state.suzerainStatus~="self" then
+        if state.mostTokensVisible==true and integer(state.mostTokens) and afterMinimum>=3
+            and afterMinimum>state.mostTokens then
+            add(r,"metrics","SUZERAINTY_GAINED_MINIMUM",1,"envoy_visible_contest:"..c.key)
+        else issue(r,"envoy_suzerainty_visibility_or_contest_unknown",c.key) end
+    end
+    issue(r,"envoy_bonus_economic_effects_unresolved",c.key)
+end
+function E.Evaluate(rules,s,c,options)
+    options=options or {}
+    local r={schemaVersion=1,metadata=C.Copy(s.metadata or {}),candidate=C.Copy(c),
+        legality=C.Copy(c.legality or {status="unknown",source="not_checked"}),
+        baseline={yields={}},delta={recurring={},oneTime={},duringConstruction={},metrics={},byCity={},byPlot={}},
+        costs=C.Copy(c.costs or {}),timing={completionTurns=c.completionTurns},breakdown={},issues={},
+        coverage={complete=true,status="modelled",validation="not_runtime_verified"}}
+    r.metadata.playerID=s.playerID;r.metadata.turn=s.turn;r.metadata.phase=s.phase;r.metadata.stateVersion=s.stateVersion
+    r._snapshot=s;r._city=s.cities and s.cities[c.cityID];r._plot=s.plots and s.plots[c.plotID];r._plotID=c.plotID
+    if r._city then r.baseline.yields=C.Copy(r._city.yields or {}) end
+    if not s.metadata or s.metadata.visibilityScope~="player" then issue(r,"visibility_scope_unverified",c.kind) end
+    if not s.metadata or not s.metadata.rulesFingerprint then issue(r,"rules_fingerprint_missing",c.kind) end
+    if r.legality.status~="legal" then issue(r,"candidate_legality_"..tostring(r.legality.status),c.kind,c.key) end
+    for _,problem in ipairs(s.issues or {}) do issue(r,"snapshot_issue",problem.code,problem.message) end
+    local root=roots[c.kind]
+    if root then
+        local ruleKey=c.kind=="GreatPerson" and (c.ruleKey or c.key) or c.key
+        local row=C.Row(rules,root[1],root[2],ruleKey)
+        local repair=(c.kind=="Building" or c.kind=="Wonder")
+            and c.parameters and c.parameters.repair==true
+        if not row then issue(r,"unknown_candidate",c.kind,c.key)
+        else
+            if repair then
+                local city=r._city
+                if not city or not city.buildings or city.buildings[ruleKey]~=true
+                    or not city.buildingPillaged or city.buildingPillaged[ruleKey]~=true then
+                    issue(r,"building_repair_target_state_unknown",ruleKey)
+                end
+                -- The construction preview is not a repair delta. Avoid
+                -- treating an existing pillaged building as a new building.
+                issue(r,"building_repair_restoration_unverified",ruleKey)
+            elseif c.kind=="Building" or c.kind=="Wonder" then building(r,rules,s,c,row)
+            elseif c.kind=="District" then district(r,rules,s,c,row)
+            elseif c.kind=="Improvement" then improvement(r,rules,s,c,row)
+            elseif c.kind=="Project" then project(r,rules,s,c,row)
+            elseif c.kind=="Technology" or c.kind=="Civic" then unlocks(r,rules,c)
+            elseif c.kind=="GreatPerson" then
+                greatPersonCost(r,rules,s,c,row)
+                -- Recruiting a person does not itself perform their unit action.
+                -- Expose those abilities as potential, never realised yield.
+                r.unlocks={}
+                for _,action in ipairs(C.Rows(rules,"GreatPersonIndividualActionModifiers",
+                    "GreatPersonIndividualType",ruleKey)) do
+                    if action.ModifierId then
+                        r.unlocks[#r.unlocks+1]={kind="GreatPersonAction",key=action.ModifierId,
+                            status="potential_requires_activation"}
+                    else issue(r,"great_person_action_rule_missing",ruleKey) end
+                end
+                if #r.unlocks>0 then issue(r,"great_person_action_context_unresolved",ruleKey) end
+            end
+            if c.kind=="Policy" or c.kind=="Government" then replaceModifierRoot(r,rules,s,c,root[3],root[2]) end
+            local overlaps=(c.kind=="Building" or c.kind=="Wonder") and c.preview and c.preview.buildingYields and next(c.preview.buildingYields)
+                or c.kind=="Improvement" and c.preview and c.preview.plotYieldsAfter
+                or c.kind=="District" and c.preview and c.preview.adjacency and next(c.preview.adjacency)
+            if not repair then
+                if overlaps and c.preview.includesModifiers~=false and c.preview.includesModifiers~="false" then
+                    issue(r,"preview_modifier_overlap_unresolved",c.kind,c.key)
+                    -- Adjacency previews cannot contain flat district base yields.
+                    -- Evaluate only that proven disjoint effect and retain an issue
+                    -- for every other modifier on this chain.
+                    if c.kind=="District" then
+                        linkedModifiers(r,rules,s,root[3],root[2],ruleKey,
+                            {EFFECT_ADJUST_DISTRICT_BASE_YIELD_CHANGE=true})
+                    elseif c.kind=="Building" or c.kind=="Wonder" then
+                        -- A six-yield potential cannot contain a granted unit,
+                        -- envoy, governor title or one-time yield grant.
+                        linkedModifiers(r,rules,s,root[3],root[2],ruleKey,
+                            {EFFECT_GRANT_UNIT_IN_CITY=true,EFFECT_GRANT_YIELD=true,
+                             EFFECT_GRANT_INFLUENCE_TOKEN=true,EFFECT_ADJUST_PLAYER_GOVERNOR_POINTS=true,
+                             EFFECT_ADD_PLAYER_FAVOR=true})
+                    end
+                else linkedModifiers(r,rules,s,root[3],root[2],ruleKey) end
+            end
+            if c.kind=="Governor" then issue(r,"governor_assignment_and_establishment_unresolved",c.key) end
+            if c.kind=="Belief" then issue(r,"belief_city_and_follower_context_unresolved",c.key) end
+        end
+    elseif c.kind=="GovernorAppointment" then
+        local governor=C.Row(rules,"Governors","GovernorType",c.key)
+        if not governor then issue(r,"unknown_candidate",c.kind,c.key)
+        else
+            local base=c.parameters and c.parameters.basePromotion
+            if not base then
+                for _,set in ipairs(C.Rows(rules,"GovernorPromotionSets","GovernorType",c.key)) do
+                    local promotion=C.Row(rules,"GovernorPromotions","GovernorPromotionType",set.GovernorPromotion)
+                    if promotion and C.Flag(promotion.BaseAbility) then
+                        if base and base~=set.GovernorPromotion then
+                            base=nil;issue(r,"governor_base_promotion_ambiguous",c.key);break
+                        end
+                        base=set.GovernorPromotion
+                    end
+                end
+            end
+            if base then
+                local linked=false
+                for _,set in ipairs(C.Rows(rules,"GovernorPromotionSets","GovernorType",c.key)) do
+                    if set.GovernorPromotion==base then linked=true;break end
+                end
+                local promotion=C.Row(rules,"GovernorPromotions","GovernorPromotionType",base)
+                if not linked or not promotion or not C.Flag(promotion.BaseAbility) then
+                    issue(r,"governor_base_promotion_invalid",c.key,base);base=nil
+                end
+            end
+            if base then
+                r.unlocks={{kind="GovernorBasePromotion",key=base,status="potential_after_establishment"}}
+            else issue(r,"governor_base_promotion_unknown",c.key) end
+            issue(r,"governor_assignment_and_establishment_unresolved",c.key)
+        end
+    elseif c.kind=="Population" then
+        population(r,s,c)
+    elseif c.kind=="TradeRoute" then
+        tradeRoute(r,rules,s,c)
+    elseif c.kind=="FeatureRemoval" or c.kind=="ResourceHarvest" then
+        local plot=r._plot
+        local sourceTable=c.kind=="FeatureRemoval" and "Feature_Removes" or "Resource_Harvests"
+        local sourceField=c.kind=="FeatureRemoval" and "FeatureType" or "ResourceType"
+        local observed=plot and (c.kind=="FeatureRemoval" and plot.feature or plot.resource)
+        if not plot or plot.visible~=true or type(observed)~="string" or observed~=c.key then
+            issue(r,"harvest_plot_state_changed_or_hidden",c.kind,c.key)
+        else
+            local rows=C.Rows(rules,sourceTable,sourceField,c.key)
+            if #rows==0 then
+                issue(r,"harvest_rule_missing",sourceTable,c.key)
+            else
+                for _,row in ipairs(rows) do
+                    local n=value(row,c.kind=="FeatureRemoval" and "Yield" or "Amount")
+                    local prerequisite=row.PrereqTech
+                    local known=prerequisite==nil and true
+                        or s.knownTechs and s.knownTechs[prerequisite]
+                    if known==nil then
+                        issue(r,"harvest_prerequisite_unknown",sourceTable,prerequisite)
+                    elseif known==false then
+                        issue(r,"harvest_prerequisite_unmet",sourceTable,prerequisite)
+                    elseif n and type(row.YieldType)=="string" then
+                        potential(r,"base_one_time_yield",sourceTable..":"..c.key,
+                            {yieldType=row.YieldType,amount=n,plotID=c.plotID},
+                            "harvest_actual_yield_unverified")
+                    else
+                        issue(r,"harvest_rule_amount_unknown",sourceTable,c.key)
+                    end
+                end
+            end
+            local tileSource=c.kind=="FeatureRemoval" and "Feature_YieldChanges"
+                or "Resource_YieldChanges"
+            for _,row in ipairs(C.Rows(rules,tileSource,sourceField,c.key)) do
+                local n=value(row,"YieldChange")
+                if n and type(row.YieldType)=="string" then
+                    potential(r,"removed_tile_base_yield_loss",tileSource..":"..c.key,
+                        {yieldType=row.YieldType,amount=-n,plotID=c.plotID,
+                         worked=plot.worked,cityID=plot.cityID},
+                        "harvest_future_plot_yield_loss_unknown")
+                else
+                    issue(r,"harvest_tile_yield_rule_invalid",tileSource,c.key)
+                end
+            end
+            if c.kind=="FeatureRemoval" and
+                #C.Rows(rules,"Feature_AdjacentYields","FeatureType",c.key)>0 then
+                issue(r,"harvest_adjacent_plot_yields_unknown",c.key)
+            end
+        end
+        -- Rule rows are base amounts. Game speed, era, current modifiers and
+        -- the consuming city are resolved by the engine at action time.
+        -- Removing a feature/resource can also change worked tile yields.
+        issue(r,"harvest_scaling_and_beneficiary_unknown",c.kind,c.key)
+        issue(r,"harvest_future_plot_yield_loss_unknown",c.kind,c.key)
+        if r.legality.status=="legal" then r.timing.completionTurns=0 end
+    elseif c.kind=="Settlement" then
+        local p=r._plot
+        if p and p.visible and p.yields then
+            for _,key in ipairs(C.YIELDS) do if C.Finite(p.yields[key]) then
+                add(r,"metrics",key.."_PRE_SETTLEMENT_PLOT_YIELD",p.yields[key],"settlement_plot",nil,p.id)
+            else issue(r,"settlement_yield_unknown",c.key,key) end end
+        else issue(r,"settlement_plot_unavailable",c.key) end
+        issue(r,"settlement_city_center_yield_transform_unknown",c.key)
+        if r.legality.status=="legal" then r.timing.completionTurns=0 end
+        if not c.parameters or not integer(c.parameters.unitID) then issue(r,"settler_unit_consumption_unpriced",c.key) end
+        issue(r,"settlement_city_projection_unresolved",c.key)
+    elseif c.kind=="Envoy" then envoy(r,rules,s,c)
+    else issue(r,"unsupported_candidate_kind",c.kind,c.key) end
+    if s.player and s.player.activeModifiersObserved and s.capabilities and s.capabilities.activeModifiersComplete~=true then
+        issue(r,"active_modifiers_incomplete",c.kind)
+    end
+    if c.preview and c.preview.validation=="not_runtime_verified" then issue(r,"preview_not_runtime_verified",c.kind,c.key) end
+    r._snapshot=nil;r._city=nil;r._plot=nil;r._plotID=nil
+    if not r.coverage.complete then r.coverage.status="partial" end
+    return r
+end
+return E
