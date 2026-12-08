@@ -4,6 +4,7 @@ include("GSVRequirements")
 include("GSVEvaluator")
 include("GSVSpecialistRules")
 include("GSVAdjacencyRules")
+include("GSVPowerRules")
 include("GSVForecast")
 
 local API = {Version=1}
@@ -209,7 +210,14 @@ local function evaluate(snapshot,candidate,options,b)
     if GSVAdjacencyRules and GSVAdjacencyRules.ValidateCandidate then
         adjacencyCheck=GSVAdjacencyRules.ValidateCandidate(rules,snapshot,candidate)
     end
+    local powerCheck
+    if GSVPowerRules and GSVPowerRules.ValidateCandidate then
+        powerCheck=GSVPowerRules.ValidateCandidate(rules,snapshot,candidate)
+    end
     local result=GSVEvaluator.Evaluate(rules,snapshot,candidate,options or {})
+    if GSVPowerRules and GSVPowerRules.ReconcileResult then
+        GSVPowerRules.ReconcileResult(candidate,result)
+    end
     if specialistCheck then
         if specialistCheck.status=="static_components_only" then
             result.rulePotentials=result.rulePotentials or {}
@@ -227,6 +235,15 @@ local function evaluate(snapshot,candidate,options,b)
             end
         end
         GSVCore.Issue(result,adjacencyCheck.reason,"adjacency_direct_rule_check")
+    end
+    if powerCheck then
+        if powerCheck.status=="static_rule_potentials" then
+            result.rulePotentials=result.rulePotentials or {}
+            for _,component in ipairs(powerCheck.components or {}) do
+                result.rulePotentials[#result.rulePotentials+1]=component
+            end
+        end
+        GSVCore.Issue(result,powerCheck.reason,"power_direct_rule_check")
     end
     if GSVForecast and GSVForecast.Apply then
         local forecasted=GSVForecast.Apply(result,snapshot,options or {})
@@ -253,11 +270,30 @@ end
 
 -- Bounded resumable batches avoid monopolising the game UI. Calling ResumeBatch
 -- advances at most count candidates; CancelBatch changes only this tool's job.
+local function denseBatchLength(candidates,limit)
+    if type(candidates)~="table" then return nil,"INVALID_BATCH" end
+    local count,highest=0,0
+    for key in pairs(candidates) do
+        if type(key)~="number" or not GSVCore.Finite(key) or key<1 or key~=math.floor(key) then
+            return nil,"INVALID_BATCH"
+        end
+        if key>limit then return nil,"BATCH_TOO_LARGE" end
+        count=count+1
+        if count>limit then return nil,"BATCH_TOO_LARGE" end
+        if key>highest then highest=key end
+    end
+    if highest~=count then return nil,"INVALID_BATCH" end
+    return count
+end
+
 function API.BeginBatch(snapshot,candidates,options)
     local b,err=validate(snapshot)
     if not b then return nil,err end
-    if type(candidates)~="table" then return nil,issue("INVALID_BATCH","Candidates must be an array") end
-    if #candidates>8192 then return nil,issue("BATCH_TOO_LARGE","A job may contain at most 8192 candidates") end
+    local candidateCount,shapeError=denseBatchLength(candidates,8192)
+    if not candidateCount then
+        return nil,issue(shapeError,shapeError=="BATCH_TOO_LARGE"
+            and "A job may contain at most 8192 candidates" or "Candidates must be a dense array")
+    end
     local jobs=0;for _ in pairs(batchJobs) do jobs=jobs+1 end
     if jobs>=MAX_BATCH_JOBS then return nil,issue("TOO_MANY_BATCHES","Release an existing batch before starting another") end
     local ok,copyCandidates,copyOptions=pcall(function()
@@ -271,7 +307,7 @@ function API.BeginBatch(snapshot,candidates,options)
     end
     serial=serial+1
     local id="gsv-batch-"..serial
-    batchJobs[id]={snapshot=snapshot,candidates=copyCandidates,options=copyOptions,index=1,total=#copyCandidates}
+    batchJobs[id]={snapshot=snapshot,candidates=copyCandidates,options=copyOptions,index=1,total=candidateCount}
     return id
 end
 function API.CancelBatch(id)
@@ -310,8 +346,11 @@ function API.ResumeBatch(id,count)
 end
 function API.EvaluateBatch(snapshot,candidates,options)
     -- Convenient synchronous route for modest sets; larger callers use BeginBatch.
-    if type(candidates)~="table" then return nil,issue("INVALID_BATCH","Candidates must be an array") end
-    if #candidates>128 then return nil,issue("BATCH_TOO_LARGE","Use BeginBatch/ResumeBatch for more than 128 candidates") end
+    local candidateCount,shapeError=denseBatchLength(candidates,128)
+    if not candidateCount then
+        return nil,issue(shapeError,shapeError=="BATCH_TOO_LARGE"
+            and "Use BeginBatch/ResumeBatch for more than 128 candidates" or "Candidates must be a dense array")
+    end
     local id,err=API.BeginBatch(snapshot,candidates,options)
     if not id then return nil,err end
     local result,all=nil,{}

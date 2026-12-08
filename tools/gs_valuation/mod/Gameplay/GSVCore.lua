@@ -95,8 +95,11 @@ function C.Weighted(values,weights)
     if type(weights)~="table" then return nil,"weights_required" end
     local n=0
     for k,v in pairs(values or {}) do
-        if v~=0 and not C.Finite(weights[k]) then return nil,"missing_weight:"..k end
-        n=n+v*(weights[k] or 0)
+        if not C.Finite(v) then return nil,"invalid_value:"..tostring(k) end
+        if v~=0 then
+            if not C.Finite(weights[k]) then return nil,"missing_weight:"..tostring(k) end
+            n=n+v*weights[k]
+        end
     end
     return n
 end

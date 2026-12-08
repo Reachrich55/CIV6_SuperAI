@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Mod id="ad67a0e5-46b2-4f26-9f8d-2364ef212667" version="1">
+  <Properties>
+    <Name>SuperAI GS Valuation Tool</Name>
+    <Description>Read-only Gathering Storm economic valuation and feature inspection. Experimental; see coverage report.</Description>
+    <Authors>CIV6 SuperAI</Authors>
+    <CompatibleVersions>2.0</CompatibleVersions>
+    <AffectsSavedGames>0</AffectsSavedGames>
+    <SupportsSinglePlayer>1</SupportsSinglePlayer>
+    <SupportsMultiplayer>0</SupportsMultiplayer>
+  </Properties>
+  <Dependencies><Mod id="4873eb62-8ccc-4574-b784-dda455e74e68" title="Expansion: Gathering Storm"/></Dependencies>
+  <ActionCriteria><Criteria id="GSV_GS"><RuleSetInUse>RULESET_EXPANSION_2</RuleSetInUse></Criteria></ActionCriteria>
+  <InGameActions>
+    <ImportFiles id="GSV_Library" criteria="GSV_GS">
+      <File>Gameplay/GSVCore.lua</File><File>Gameplay/GSVRequirements.lua</File>
+      <File>Gameplay/GSVEvaluator.lua</File><File>Gameplay/GSVSpecialistRules.lua</File>
+      <File>Gameplay/GSVAdjacencyRules.lua</File><File>Gameplay/GSVPowerRules.lua</File>
+      <File>Gameplay/GSVForecast.lua</File>
+      <File>UI/GSVRead.lua</File>
+    </ImportFiles>
+    <AddGameplayScripts id="GSV_Service" criteria="GSV_GS"><File>Gameplay/GSVRuntime.lua</File></AddGameplayScripts>
+    <AddUserInterfaces id="GSV_Inspector" criteria="GSV_GS">
+      <Properties><Context>InGame</Context></Properties><File>UI/GSVPanel.xml</File>
+    </AddUserInterfaces>
+  </InGameActions>
+  <Files>
+    <File>Gameplay/GSVCore.lua</File><File>Gameplay/GSVRequirements.lua</File>
+    <File>Gameplay/GSVEvaluator.lua</File><File>Gameplay/GSVSpecialistRules.lua</File>
+    <File>Gameplay/GSVAdjacencyRules.lua</File><File>Gameplay/GSVPowerRules.lua</File>
+    <File>Gameplay/GSVForecast.lua</File>
+    <File>Gameplay/GSVRuntime.lua</File><File>UI/GSVRead.lua</File>
+    <File>UI/GSVPanel.lua</File><File>UI/GSVPanel.xml</File>
+  </Files>
+</Mod>
