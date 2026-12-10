@@ -219,6 +219,28 @@ local function yvalues(object,method,...)
     end
     return out
 end
+-- The official CitySupport reads the six city yields through YieldTypes.
+-- Use that same enum for city totals; projected GameInfo indices remain a
+-- fallback when the enum is unavailable in a test or UI context.
+local CITY_YIELDS={"FOOD","PRODUCTION","GOLD","SCIENCE","CULTURE","FAITH"}
+local function cityYields(city)
+    local out={}
+    for _,name in ipairs(CITY_YIELDS) do
+        local index=YieldTypes and YieldTypes[name]
+        if GSVCore.Finite(index) and index>=0 and index==math.floor(index) then
+            local value=call(city,"GetYield",index)
+            if GSVCore.Finite(value) then out["YIELD_"..name]=value end
+        end
+    end
+    for _,row in ipairs((rules or {}).Yields or {}) do
+        if out[row.YieldType]==nil and GSVCore.Finite(row.Index)
+            and row.Index>=0 and row.Index==math.floor(row.Index) then
+            local value=call(city,"GetYield",row.Index)
+            if GSVCore.Finite(value) then out[row.YieldType]=value end
+        end
+    end
+    return out
+end
 local function issue(snapshot,code,message)
     snapshot.issues[#snapshot.issues+1]={code=code,message=message}
 end
@@ -567,7 +589,7 @@ local function collectCity(city,snapshot)
     local c={id=id,owner=snapshot.playerID,originalOwner=call(city,"GetOriginalOwner"),
         x=city:GetX(),y=city:GetY(),plotID=center and center:GetIndex(),
         continent=center and typeName("Continents",call(center,"GetContinentType"),"ContinentType"),
-        population=call(city,"GetPopulation"),yields=yvalues(city,"GetYield"),buildings={},districts={},
+        population=call(city,"GetPopulation"),yields=cityYields(city),buildings={},districts={},
         workedPlots={},buildingPillaged={},districtInstances={},buildingLocations={},productionQuotes={}}
     c.production=c.yields.YIELD_PRODUCTION
     local growth=call(city,"GetGrowth")
@@ -1482,7 +1504,19 @@ function R.Candidates(snapshot,kind,subject)
         end
     elseif kind=="Settlement" then
         local unit=ownedUnit(player,params.unitID)
-        for plotID,plot in pairs(snapshot.plots) do
+        local sites=snapshot.plots
+        if params.plotID~=nil then
+            if type(params.plotID)~="number" or params.plotID<0
+                or params.plotID~=math.floor(params.plotID) then
+                return nil,{code="INVALID_PLOT_ID",message="Settlement plot ID must be a nonnegative integer"}
+            end
+            local selected=snapshot.plots[params.plotID]
+            if not selected or selected.visible~=true then
+                return nil,{code="VISIBLE_PLOT_REQUIRED",message="A currently visible settlement plot is required"}
+            end
+            sites={[params.plotID]=selected}
+        end
+        for plotID,plot in pairs(sites) do
             if plot.visible and not plot.water and not plot.mountain then
                 local place=legal(nil,"settler_unit_or_future_position_unavailable")
                 if unit and call(unit,"GetX")==plot.x and call(unit,"GetY")==plot.y then

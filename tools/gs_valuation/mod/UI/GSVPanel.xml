@@ -1,2 +1,49 @@
 <?xml version="1.0" encoding="utf-8"?>
-<Context />
+<Context ColorSet="Beige_Black_Alpha" FontSize="14">
+  <!-- The handle is visible immediately. Opening it does not query game state. -->
+  <GridButton ID="GSVOpenButton" Anchor="R,C" Offset="-12,0" Size="108,34" Style="SquareButton" ConsumeMouseOver="1">
+    <Label Anchor="C,C" String="GS 收益" Style="FontNormal14" />
+  </GridButton>
+
+  <Grid ID="GSVWindow" Anchor="R,C" Offset="-12,0" Size="610,690" Hidden="1" ConsumeAllMouse="1">
+    <Box Anchor="C,C" Size="parent,parent" Color="26,24,22,245" />
+    <Grid Anchor="C,C" Size="parent-4,parent-4" Texture="Controls_DecoFrame" SliceCorner="20,19" SliceSize="1,1" SliceTextureSize="40,38" Color="143,122,82,200" />
+    <Label Anchor="L,T" Offset="18,14" String="GS 收益评估（只读）" Style="FontNormal18" Color="230,216,182,255" />
+    <GridButton ID="GSVCloseButton" Anchor="R,T" Offset="-16,12" Size="30,30" Style="SquareButton"><Label Anchor="C,C" String="X" Style="FontNormal14" /></GridButton>
+    <Label ID="GSVStatus" Anchor="L,T" Offset="18,52" Size="570,auto" WrapWidth="570" String="点击“读取”后采集当前本玩家状态" Style="FontNormal14" />
+
+    <Label Anchor="L,T" Offset="18,88" String="类别" Style="FontNormal14" />
+    <GridButton ID="GSVPrevKind" Anchor="L,T" Offset="18,110" Size="48,28" Style="SquareButton"><Label Anchor="C,C" String="&lt;" /></GridButton>
+    <Label ID="GSVKindText" Anchor="L,T" Offset="74,116" Size="238,auto" WrapWidth="238" String="建筑" Style="FontNormal14" />
+    <GridButton ID="GSVNextKind" Anchor="L,T" Offset="310,110" Size="48,28" Style="SquareButton"><Label Anchor="C,C" String="&gt;" /></GridButton>
+
+    <Label Anchor="L,T" Offset="18,150" String="城市" Style="FontNormal14" />
+    <GridButton ID="GSVPrevCity" Anchor="L,T" Offset="18,172" Size="48,28" Style="SquareButton"><Label Anchor="C,C" String="&lt;" /></GridButton>
+    <Label ID="GSVCityText" Anchor="L,T" Offset="74,178" Size="238,auto" WrapWidth="238" String="读取后选择" Style="FontNormal14" />
+    <GridButton ID="GSVNextCity" Anchor="L,T" Offset="310,172" Size="48,28" Style="SquareButton"><Label Anchor="C,C" String="&gt;" /></GridButton>
+    <GridButton ID="GSVRefreshButton" Anchor="R,T" Offset="-18,165" Size="112,36" Style="SquareButton"><Label Anchor="C,C" String="读取当前状态" Style="FontNormal14" /></GridButton>
+
+    <Label Anchor="L,T" Offset="18,212" String="地块 / 人口来源" Style="FontNormal14" />
+    <GridButton ID="GSVPrevPlot" Anchor="L,T" Offset="18,234" Size="48,28" Style="SquareButton"><Label Anchor="C,C" String="&lt;" /></GridButton>
+    <Label ID="GSVPlotText" Anchor="L,T" Offset="74,240" Size="416,auto" WrapWidth="416" String="读取后选择" Style="FontNormal14" />
+    <GridButton ID="GSVNextPlot" Anchor="R,T" Offset="-18,234" Size="48,28" Style="SquareButton"><Label Anchor="C,C" String="&gt;" /></GridButton>
+
+    <Label Anchor="L,T" Offset="18,269" String="候选" Style="FontNormal14" />
+    <GridButton ID="GSVPrevCandidate" Anchor="L,T" Offset="18,291" Size="48,28" Style="SquareButton"><Label Anchor="C,C" String="&lt;" /></GridButton>
+    <Label ID="GSVCandidateText" Anchor="L,T" Offset="74,297" Size="416,auto" WrapWidth="416" String="尚未读取" Style="FontNormal14" />
+    <GridButton ID="GSVNextCandidate" Anchor="R,T" Offset="-18,291" Size="48,28" Style="SquareButton"><Label Anchor="C,C" String="&gt;" /></GridButton>
+
+    <GridButton ID="GSVPrevDetail" Anchor="L,T" Offset="18,334" Size="72,28" Style="SquareButton"><Label Anchor="C,C" String="上页" /></GridButton>
+    <Label ID="GSVDetailPageText" Anchor="L,T" Offset="102,340" Size="350,auto" String="详情 0/0" Style="FontNormal14" />
+    <GridButton ID="GSVNextDetail" Anchor="R,T" Offset="-18,334" Size="72,28" Style="SquareButton"><Label Anchor="C,C" String="下页" /></GridButton>
+
+    <ScrollPanel ID="GSVDetailScroll" Anchor="L,T" Offset="18,373" Size="574,292" Vertical="1" AutoScrollBar="1">
+      <Stack ID="GSVDetailStack" Anchor="L,T" StackGrowth="Bottom" Size="550,auto">
+        <Label ID="GSVDetailText" Anchor="L,T" Size="550,auto" WrapWidth="550" String="收益详情在读取后显示。未知收益不会显示为零。" Style="FontNormal14" />
+      </Stack>
+      <ScrollBar Style="Slider_Vert" Anchor="R,T" AnchorSide="O,I" Length="284" />
+      <UpButton Style="Scroll_Up" Anchor="R,T" AnchorSide="O,I" />
+      <DownButton Style="Scroll_Down" Anchor="R,B" AnchorSide="O,I" />
+    </ScrollPanel>
+  </Grid>
+</Context>
