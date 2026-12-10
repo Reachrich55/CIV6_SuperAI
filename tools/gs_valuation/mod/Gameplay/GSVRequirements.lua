@@ -210,7 +210,16 @@ end
 handlers.REQUIREMENT_CITY_HAS_SPECIFIC_GOVERNOR_PROMOTION_TYPE=function(x,a)
     local governor=x.city and x.city.governor
     if governor==false then return false end
-    if type(governor)=="table" then return has(governor.promotions,a.GovernorPromotionType) end
+    if type(governor)=="table" then
+        if a.Established~=nil then
+            -- The official renewable-energy rule explicitly requires an
+            -- established governor. Unknown establishment stays unknown.
+            if a.Established~="1" and a.Established~=1 then return nil end
+            if governor.established==false or governor.established==0 then return false end
+            if governor.established~=true and governor.established~=1 then return nil end
+        end
+        return has(governor.promotions,a.GovernorPromotionType)
+    end
 end
 -- @supports-requirement REQUIREMENT_CITY_HAS_GOVERNOR_WITH_X_TITLES
 handlers.REQUIREMENT_CITY_HAS_GOVERNOR_WITH_X_TITLES=function(x,a)
