@@ -615,13 +615,38 @@ effect.EFFECT_GRANT_PRODUCTION_IN_CITY=function(r,_,_,a,x,source)
         {cityID=x.city.id,rawAmount=n,keepOverflow=false},
         "city_production_grant_target_and_overflow_unknown")
 end
+local function terrainAdjacencyArguments(a)
+    local allowed={Amount=true,Description=true,DistrictType=true,
+        TerrainType=true,TilesRequired=true,YieldType=true}
+    local count=0
+    for key in pairs(a or {}) do
+        if not allowed[key] then return nil end
+        count=count+1
+    end
+    if count<4 or count>6 then return nil end
+    local n=tonumber(a.Amount)
+    local tiles=a.TilesRequired~=nil and tonumber(a.TilesRequired) or nil
+    if not C.Finite(n) or a.TilesRequired~=nil and (not C.Finite(tiles)
+        or tiles<1 or tiles>6 or tiles~=math.floor(tiles)) or not six[a.YieldType]
+        or type(a.DistrictType)~="string" or not a.DistrictType:match("^DISTRICT_[A-Z0-9_]+$")
+        or type(a.TerrainType)~="string" or not a.TerrainType:match("^TERRAIN_[A-Z0-9_]+$")
+        or a.Description~=nil and (type(a.Description)~="string"
+            or not a.Description:match("^LOC_[A-Z0-9_]+$")) then return nil end
+    return n,tiles
+end
+-- @supports-effect EFFECT_TERRAIN_ADJACENCY
 local adjacencyEffects={EFFECT_TERRAIN_ADJACENCY="terrain",
     EFFECT_FEATURE_ADJACENCY="feature",EFFECT_DISTRICT_ADJACENCY="district"}
 for name,field in pairs(adjacencyEffects) do
-    effect[name]=function(r,_,_,a,x,source)
-        local n=amount(a)
+    effect[name]=function(r,_,s,a,x,source)
+        local n,tiles
+        if field=="terrain" then n,tiles=terrainAdjacencyArguments(a)
+        else n=amount(a) end
         if not C.Finite(n) or not six[a.YieldType] or type(a.DistrictType)~="string"
             or not x.city then issue(r,"adjacency_rule_arguments_unknown",source);return end
+        if field=="terrain" and (x.city.owner~=s.playerID or not C.Finite(x.city.id)) then
+            issue(r,"adjacency_city_context_unknown",source);return
+        end
         local target=field=="terrain" and a.TerrainType or field=="feature" and a.FeatureType
         local instances=x.city.districtInstances
         if type(instances)~="table" then issue(r,"adjacency_district_instances_unknown",source);return end
@@ -630,68 +655,137 @@ for name,field in pairs(adjacencyEffects) do
             if district.key==a.DistrictType then
                 matched=true
                 local plot=x.snapshot.plots and x.snapshot.plots[district.plotID]
+                if field=="terrain" and (district.complete~=true or district.pillaged~=false
+                    or type(plot)~="table" or plot.visible~=true) then
+                    issue(r,"adjacency_district_or_plot_state_unknown",source,district.plotID)
+                else
                 local count,complete=0,type(plot)=="table" and plot.visible==true
                     and type(plot.neighbors)=="table" and #plot.neighbors<=6
                 if complete then
+                    local seen={}
                     for _,id in ipairs(plot.neighbors) do
                         local neighbor=x.snapshot.plots[id]
-                        if not neighbor or neighbor.visible~=true then complete=false
+                        if seen[id] then complete=false
+                        elseif not neighbor or neighbor.visible~=true then complete=false
                         elseif field=="district" then
                             if type(neighbor.district)=="string" then count=count+1
                             elseif neighbor.district==nil then complete=false end
                         elseif neighbor[field]==target then count=count+1
                         elseif neighbor[field]==nil then complete=false end
+                        seen[id]=true
                     end
                 end
                 potential(r,"adjacency_rule",source,{cityID=x.city.id,
                     districtType=a.DistrictType,plotID=district.plotID,
                     neighborField=field,neighborType=target,yieldType=a.YieldType,
-                    rawAmount=n,matchingVisibleNeighbors=count,neighborhoodComplete=complete},
+                    rawAmount=n,tilesRequired=tiles,description=a.Description,
+                    matchingVisibleNeighbors=count,neighborhoodComplete=complete},
                     "adjacency_stacking_and_rounding_unverified")
+                end
             end
         end
         if not matched then
+            if field=="terrain" and x.city.districtsComplete~=true then
+                issue(r,"adjacency_district_catalog_incomplete",source);return
+            end
             potential(r,"adjacency_rule",source,{cityID=x.city.id,
                 districtType=a.DistrictType,neighborField=field,neighborType=target,
-                yieldType=a.YieldType,rawAmount=n},"future_district_adjacency_unmodelled")
+                yieldType=a.YieldType,rawAmount=n,tilesRequired=tiles,
+                description=a.Description},"future_district_adjacency_unmodelled")
         end
     end
 end
+-- The percentage applies to buildings inside one district. A city's total
+-- yield or the policy tooltip is not an unmodified building-yield base.
+-- @supports-effect EFFECT_ADJUST_BUILDING_YIELD_MODIFIERS_FOR_DISTRICT
 effect.EFFECT_ADJUST_BUILDING_YIELD_MODIFIERS_FOR_DISTRICT=function(r,_,_,a,x,source)
-    local n=amount(a)
-    if not C.Finite(n) or not six[a.YieldType] or not x.city
-        or type(a.DistrictType)~="string" then
+    local n=tonumber(a.Amount)
+    if not exactArgs(a,{Amount=true,DistrictType=true,YieldType=true})
+        or not C.Finite(n) or not six[a.YieldType]
+        or type(a.DistrictType)~="string"
+        or not a.DistrictType:match("^DISTRICT_[A-Z0-9_]+$") then
         issue(r,"district_building_modifier_arguments_unknown",source);return
     end
-    potential(r,"district_building_yield_modifier",source,{cityID=x.city.id,
-        districtType=a.DistrictType,yieldType=a.YieldType,rawAmount=n},
-        "district_building_unmodified_yield_unknown")
+    local city=x.city
+    if not city or not x.snapshot or city.owner~=x.snapshot.playerID then
+        issue(r,"district_building_modifier_city_unknown",source);return
+    end
+    if city.districtsComplete~=true or type(city.districtInstances)~="table" then
+        issue(r,"district_building_modifier_districts_unknown",source);return
+    end
+    local found=false
+    for _,district in ipairs(city.districtInstances) do
+        if district.key==a.DistrictType then
+            found=true
+            local plot=x.snapshot.plots and x.snapshot.plots[district.plotID]
+            if district.complete==nil or district.pillaged==nil
+                or not C.Flag(district.complete) or C.Flag(district.pillaged)
+                or not plot or plot.visible~=true or plot.owner~=x.snapshot.playerID
+                or plot.district~=a.DistrictType then
+                issue(r,"district_building_modifier_target_unknown",source,district.id)
+            else
+                potential(r,"district_building_yield_modifier",source,{cityID=city.id,
+                    districtType=a.DistrictType,districtPlotID=district.plotID,
+                    yieldType=a.YieldType,rawPercent=n},
+                    "district_building_unmodified_yield_unknown")
+            end
+        end
+    end
+    if not found then
+        potential(r,"district_building_yield_modifier",source,{cityID=city.id,
+            districtType=a.DistrictType,yieldType=a.YieldType,rawPercent=n,
+            targetStatus="future_district"},"future_district_building_yield_unknown")
+    end
 end
+-- The rule's threshold can be observed on a district plot, but final yield
+-- stacking and appeal changes after a candidate action are not known.
+-- @supports-effect EFFECT_ADJUST_DISTRICT_YIELD_BASED_ON_APPEAL
 effect.EFFECT_ADJUST_DISTRICT_YIELD_BASED_ON_APPEAL=function(r,_,_,a,x,source)
     local n=tonumber(a.YieldChange)
     local threshold=tonumber(a.RequiredAppeal)
-    if not C.Finite(n) or not C.Finite(threshold) or not six[a.YieldType]
-        or type(a.DistrictType)~="string" or not x.city then
+    if not exactArgs(a,{Description=true,DistrictType=true,RequiredAppeal=true,
+            YieldChange=true,YieldType=true})
+        or not C.Finite(n) or not C.Finite(threshold) or not six[a.YieldType]
+        or type(a.Description)~="string"
+        or not a.Description:match("^LOC_[A-Z0-9_]+$")
+        or type(a.DistrictType)~="string"
+        or not a.DistrictType:match("^DISTRICT_[A-Z0-9_]+$") then
         issue(r,"appeal_district_rule_arguments_unknown",source);return
     end
+    local city=x.city
+    if not city or not x.snapshot or city.owner~=x.snapshot.playerID then
+        issue(r,"appeal_district_rule_city_unknown",source);return
+    end
+    if city.districtsComplete~=true or type(city.districtInstances)~="table" then
+        issue(r,"appeal_district_instances_unknown",source);return
+    end
     local matched=false
-    for _,district in ipairs(x.city.districtInstances or {}) do
+    for _,district in ipairs(city.districtInstances) do
         if district.key==a.DistrictType then
             matched=true
             local plot=x.snapshot.plots and x.snapshot.plots[district.plotID]
-            local appeal=plot and plot.visible==true and plot.appeal or nil
-            potential(r,"appeal_district_yield",source,{cityID=x.city.id,
-                districtType=a.DistrictType,plotID=district.plotID,
-                yieldType=a.YieldType,rawYieldChange=n,requiredAppeal=threshold,
-                observedAppeal=appeal,observedThresholdMet=C.Finite(appeal)
-                    and (appeal>=threshold and "yes" or "no") or nil},
-                "district_appeal_yield_settlement_unverified")
+            if district.complete==nil or district.pillaged==nil
+                or not C.Flag(district.complete) or C.Flag(district.pillaged)
+                or not plot or plot.visible~=true or plot.owner~=x.snapshot.playerID
+                or plot.district~=a.DistrictType then
+                issue(r,"appeal_district_target_unknown",source,district.id)
+            else
+                local appeal=plot.appeal
+                if not C.Finite(appeal) then issue(r,"appeal_district_read_unavailable",source,district.plotID) end
+                potential(r,"appeal_district_yield",source,{cityID=city.id,
+                    districtType=a.DistrictType,plotID=district.plotID,
+                    yieldType=a.YieldType,rawYieldChange=n,requiredAppeal=threshold,
+                    observedAppeal=C.Finite(appeal) and appeal or nil,
+                    observedThresholdMet=C.Finite(appeal)
+                        and (appeal>=threshold and "yes" or "no") or nil},
+                    "district_appeal_yield_settlement_unverified")
+            end
         end
     end
     if not matched then
-        potential(r,"appeal_district_yield",source,{cityID=x.city.id,
+        potential(r,"appeal_district_yield",source,{cityID=city.id,
             districtType=a.DistrictType,yieldType=a.YieldType,
-            rawYieldChange=n,requiredAppeal=threshold},
+            rawYieldChange=n,requiredAppeal=threshold,targetStatus="future_district"},
             "future_district_appeal_unmodelled")
     end
 end
@@ -845,6 +939,9 @@ local function modifier(r,rules,s,id,origin,depth,visited,inheritedContext,allow
     local a=C.Args(rules,"ModifierArguments","ModifierId",id)
     local e=dynamic.EffectType
     if e=="EFFECT_ADJUST_DISTRICT_YIELD_MODIFIER"
+        or e=="EFFECT_TERRAIN_ADJACENCY"
+        or e=="EFFECT_ADJUST_BUILDING_YIELD_MODIFIERS_FOR_DISTRICT"
+        or e=="EFFECT_ADJUST_DISTRICT_YIELD_BASED_ON_APPEAL"
         or e=="EFFECT_ADJUST_CITY_FREE_POWER"
         or e=="EFFECT_ADJUST_DISTRICT_TOURISM_CHANGE"
         or e=="EFFECT_ADJUST_TRADE_ROUTE_YIELD"
@@ -1149,6 +1246,111 @@ local function district(r,rules,s,c,row)
     if #C.Rows(rules,"District_Adjacencies","DistrictType",c.key)>0 and not preview then issue(r,"adjacency_rules_unresolved",c.key) end
     if c.parameters and c.parameters.replacesDistrict then issue(r,"district_replacement_unresolved",c.key) end
 end
+-- These two abilities are linked to a candidate or to the decision player's
+-- own civilization trait. A granted ability is an action opportunity, not a
+-- yield. The other economic ability grants (Lisbon and the economic golden
+-- age commemoration) need activation and unit-subject reads that the snapshot
+-- does not have, so they are deliberately absent from candidate estimates.
+local noncombatAbilityShapes={
+    ABILITY_ARCHAEOLOGIST_ENTER_FOREIGN_LANDS={tag="CLASS_ARCHAEOLOGIST",children={
+        {id="MOD_ENTER_FOREIGN_LANDS",modifierType="MODIFIER_PLAYER_UNIT_ADJUST_ENTER_FOREIGN_LANDS",
+         effect="EFFECT_ADJUST_UNIT_ENTER_FOREIGN_LANDS",argument="Enter",value="1"}}},
+    ABILITY_MEDITERRANEAN_COLONIES={tag="CLASS_SETTLER",children={
+        {id="MEDITERRANEAN_COLONIES_EXTRA_MOVEMENT",modifierType="MODIFIER_PLAYER_UNIT_ADJUST_MOVEMENT",
+         effect="EFFECT_ADJUST_UNIT_MOVEMENT",argument="Amount",value="2",
+         requirement="REQUIREMENTS_UNIT_IS_EMBARKED"},
+        {id="MEDITERRANEAN_COLONIES_EXTRA_SIGHT",modifierType="MODIFIER_PLAYER_UNIT_ADJUST_SIGHT",
+         effect="EFFECT_ADJUST_UNIT_SIGHT",argument="Amount",value="2",
+         requirement="REQUIREMENTS_UNIT_IS_EMBARKED"},
+        {id="MEDITERRANEAN_COLONIES_IGNORE_EMBARK_DISEMBARK_COST",
+         modifierType="MODIFIER_PLAYER_UNIT_ADJUST_IGNORE_SHORES",
+         effect="EFFECT_ADJUST_UNIT_IGNORE_SHORES",argument="Ignore",value="1"}}},
+}
+local function exactRuleFlag(value,expected)
+    if type(value)=="boolean" then return value==expected end
+    if value==0 or value==1 then return (value==1)==expected end
+    return false
+end
+local function exactAbilityModifierFlags(def,permanent)
+    return def and def.OwnerStackLimit==nil and def.SubjectStackLimit==nil
+        and exactRuleFlag(def.RunOnce,false) and exactRuleFlag(def.NewOnly,false)
+        and exactRuleFlag(def.Permanent,permanent) and exactRuleFlag(def.Repeatable,false)
+end
+local function exactIdentityArgument(rows,name,value)
+    return #rows==1 and rows[1].Name==name and rows[1].Value==value
+        and rows[1].Type=="ARGTYPE_IDENTITY" and rows[1].Extra==nil
+        and rows[1].SecondExtra==nil
+end
+local function exactEmbarkedRequirement(rules)
+    local sets=C.Rows(rules,"RequirementSets","RequirementSetId","REQUIREMENTS_UNIT_IS_EMBARKED")
+    local members=C.Rows(rules,"RequirementSetRequirements","RequirementSetId","REQUIREMENTS_UNIT_IS_EMBARKED")
+    local requirements=C.Rows(rules,"Requirements","RequirementId","REQUIRES_UNIT_IS_EMBARKED")
+    return #sets==1 and sets[1].RequirementSetType=="REQUIREMENTSET_TEST_ALL"
+        and #members==1 and members[1].RequirementId=="REQUIRES_UNIT_IS_EMBARKED"
+        and #requirements==1 and requirements[1].RequirementType=="REQUIREMENT_UNIT_EMBARKED"
+        and exactRuleFlag(requirements[1].Inverse,false)
+        and exactRuleFlag(requirements[1].Reverse,false)
+        and exactRuleFlag(requirements[1].Persistent,false)
+        and exactRuleFlag(requirements[1].Triggered,false)
+        and #C.Rows(rules,"RequirementArguments","RequirementId","REQUIRES_UNIT_IS_EMBARKED")==0
+end
+local function exactNoncombatAbilityShape(rules,abilityType)
+    local expected=noncombatAbilityShapes[abilityType]
+    if not expected then return false end
+    local abilities=C.Rows(rules,"UnitAbilities","UnitAbilityType",abilityType)
+    local tags=C.Rows(rules,"TypeTags","Type",abilityType)
+    local links=C.Rows(rules,"UnitAbilityModifiers","UnitAbilityType",abilityType)
+    if #abilities~=1 or not exactRuleFlag(abilities[1].Inactive,true)
+        or not exactRuleFlag(abilities[1].Permanent,true)
+        or #tags~=1 or tags[1].Tag~=expected.tag
+        or #links~=#expected.children then return false end
+    local linked={}
+    for _,row in ipairs(links) do
+        if linked[row.ModifierId] then return false end
+        linked[row.ModifierId]=true
+    end
+    for _,child in ipairs(expected.children) do
+        if not linked[child.id] then return false end
+        local definitions=C.Rows(rules,"Modifiers","ModifierId",child.id)
+        local def=definitions[1]
+        local dynamic=def and C.Rows(rules,"DynamicModifiers","ModifierType",def.ModifierType) or {}
+        if #definitions~=1 or def.ModifierType~=child.modifierType
+            or not exactAbilityModifierFlags(def,false)
+            or def.OwnerRequirementSetId~=nil
+            or def.SubjectRequirementSetId~=child.requirement
+            or #dynamic~=1 or dynamic[1].EffectType~=child.effect
+            or dynamic[1].CollectionType~="COLLECTION_OWNER"
+            or not exactIdentityArgument(C.Rows(rules,"ModifierArguments","ModifierId",child.id),
+                child.argument,child.value) then return false end
+        if child.requirement and not exactEmbarkedRequirement(rules) then return false end
+    end
+    return true
+end
+local function noncombatAbilityOpportunity(r,rules,link,field,key,modifierId,abilityType,activation)
+    local matches=0
+    for _,row in ipairs(C.Rows(rules,link,field,key)) do
+        if row.ModifierId==modifierId then matches=matches+1 end
+    end
+    local source=link..":"..key
+    if matches~=1 then issue(r,"unit_ability_rule_link_unknown",source,modifierId);return end
+    local definitions=C.Rows(rules,"Modifiers","ModifierId",modifierId)
+    local def=definitions[1]
+    local dynamic=def and C.Rows(rules,"DynamicModifiers","ModifierType",def.ModifierType) or {}
+    local arguments=C.Rows(rules,"ModifierArguments","ModifierId",modifierId)
+    if #definitions~=1 or def.ModifierType~="MODIFIER_PLAYER_UNITS_GRANT_ABILITY"
+        or not exactAbilityModifierFlags(def,true)
+        or #dynamic~=1 or dynamic[1].EffectType~="EFFECT_GRANT_ABILITY"
+        or dynamic[1].CollectionType~="COLLECTION_PLAYER_UNITS"
+        or def.OwnerRequirementSetId~=nil or def.SubjectRequirementSetId~=nil
+        or not exactIdentityArgument(arguments,"AbilityType",abilityType)
+        or not exactNoncombatAbilityShape(rules,abilityType) then
+        issue(r,"unit_ability_rule_shape_unknown",source,modifierId)
+        return
+    end
+    potential(r,"noncombat_unit_ability_opportunity",modifierId,
+        {abilityType=abilityType,activation=activation,unitSubject="unresolved",
+         economicValue="unpriced"},"unit_ability_action_value_unresolved")
+end
 local function building(r,rules,s,c,row)
     local city=r._city
     if not city then issue(r,"city_required",c.kind,c.key);return end
@@ -1209,6 +1411,11 @@ local function building(r,rules,s,c,row)
     if row.CitizenSlots~=nil then
         local slots=tonumber(row.CitizenSlots)
         if C.Finite(slots) and slots>0 then issue(r,"future_citizen_assignment_unresolved",source) end
+    end
+    if c.kind=="Wonder" and c.key=="BUILDING_TERRACOTTA_ARMY" then
+        noncombatAbilityOpportunity(r,rules,"BuildingModifiers","BuildingType",c.key,
+            "TERRACOTTA_ARMY_ARCHAEOLOGIST_OPEN_BORDERS",
+            "ABILITY_ARCHAEOLOGIST_ENTER_FOREIGN_LANDS","wonder_completion")
     end
     if c.kind=="Wonder" then issue(r,"wonder_race_and_unique_effects_unresolved",source) end
 end
@@ -1906,6 +2113,13 @@ function E.Evaluate(rules,s,c,options)
         if r.legality.status=="legal" then r.timing.completionTurns=0 end
         if not c.parameters or not integer(c.parameters.unitID) then issue(r,"settler_unit_consumption_unpriced",c.key) end
         issue(r,"settlement_city_projection_unresolved",c.key)
+        if s.player and s.player.traits
+            and s.player.traits.TRAIT_CIVILIZATION_MEDITERRANEAN_COLONIES==true then
+            noncombatAbilityOpportunity(r,rules,"TraitModifiers","TraitType",
+                "TRAIT_CIVILIZATION_MEDITERRANEAN_COLONIES",
+                "TRAIT_MEDITERRANEAN_COLONIES_GRANT_SETTLERS_ABILITY",
+                "ABILITY_MEDITERRANEAN_COLONIES","owned_civilization_trait")
+        end
     elseif c.kind=="Envoy" then envoy(r,rules,s,c)
     else issue(r,"unsupported_candidate_kind",c.kind,c.key) end
     if s.player and s.player.activeModifiersObserved and s.capabilities and s.capabilities.activeModifiersComplete~=true then
