@@ -18,7 +18,7 @@ local TABLES={"Yields","GlobalParameters","GameSpeeds","Difficulties","Eras","Co
  "Governors","GovernorPromotions","GovernorPromotionModifiers","GovernorPromotionPrereqs","GovernorPromotionSets",
  "Beliefs","BeliefModifiers","Religions","GreatPersonClasses","GreatPersonIndividuals","GreatPersonIndividualActionModifiers",
  "GreatPersonIndividualBirthModifiers","GreatPersonIndividualIconModifiers","Civilizations","CivilizationTraits",
- "Leaders","LeaderTraits","Traits","TraitModifiers","TypeTags","DiplomaticActions","Happinesses","Happinesses_XP1",
+ "Leaders","LeaderTraits","Traits","TraitModifiers","GameModifiers","TypeTags","DiplomaticActions","Happinesses","Happinesses_XP1",
  "Modifiers","ModifierArguments","DynamicModifiers","Requirements","RequirementArguments","RequirementSets",
  "RequirementSetRequirements","Types"}
 local rules,rulesHash

@@ -543,6 +543,109 @@ for _,name in ipairs(tradeEffects) do
             "trade_route_branch_and_duration_unmodelled")
     end
 end
+-- Faith purchase permission for a proven military unit class belongs to the
+-- separate military planner. A tag alone is not sufficient: a changed mod may
+-- attach a civilian unit to that tag, so inspect every linked unit definition.
+local militaryFaithTags={}
+for _,name in ipairs({"ANTI_CAVALRY","HEAVY_CAVALRY","HEAVY_CHARIOT",
+    "LIGHT_CAVALRY","LIGHT_CHARIOT","MELEE","RANGED","RANGED_CAVALRY",
+    "RECON","SIEGE","NAVAL_CARRIER","NAVAL_MELEE","NAVAL_RAIDER",
+    "NAVAL_RANGED"}) do militaryFaithTags["CLASS_"..name]=true end
+local function militaryFaithPurchaseRule(rules,a,source)
+    if not exactArgs(a,{Tag=true}) or not militaryFaithTags[a.Tag] then return false end
+    local arguments=C.Rows(rules,"ModifierArguments","ModifierId",source)
+    local defs=C.Rows(rules,"Modifiers","ModifierId",source)
+    local def=defs[1]
+    local dynamic=def and C.Rows(rules,"DynamicModifiers","ModifierType",def.ModifierType) or {}
+    local function zero(v) return v==0 or v==false end
+    if #arguments~=1 or arguments[1].Name~="Tag" or arguments[1].Value~=a.Tag
+        or arguments[1].Type~="ARGTYPE_IDENTITY"
+        or arguments[1].Extra~=nil or arguments[1].SecondExtra~=nil
+        or #defs~=1 or def.ModifierType~="MODIFIER_PLAYER_CITIES_ENABLE_UNIT_FAITH_PURCHASE"
+        or def.OwnerRequirementSetId~=nil or def.SubjectRequirementSetId~=nil
+        or not zero(def.RunOnce) or not zero(def.NewOnly)
+        or not zero(def.Permanent) or not zero(def.Repeatable)
+        or def.OwnerStackLimit~=nil or def.SubjectStackLimit~=nil
+        or #dynamic~=1 or dynamic[1].CollectionType~="COLLECTION_PLAYER_CITIES"
+        or dynamic[1].EffectType~="EFFECT_ENABLE_UNIT_FAITH_PURCHASE" then return false end
+    local tagged=C.Rows(rules,"TypeTags","Tag",a.Tag)
+    local unitCount,seen=0,{}
+    for _,row in ipairs(tagged) do
+        if type(row.Type)=="string" and row.Type:match("^UNIT_[A-Z0-9_]+$") then
+            if seen[row.Type] then return false end
+            seen[row.Type]=true;unitCount=unitCount+1
+            local units=C.Rows(rules,"Units","UnitType",row.Type)
+            local unit=units[1]
+            local combat=unit and tonumber(unit.Combat)
+            local ranged=unit and tonumber(unit.RangedCombat)
+            if #units~=1 or not unit
+                or (unit.FormationClass~="FORMATION_CLASS_LAND_COMBAT"
+                    and unit.FormationClass~="FORMATION_CLASS_NAVAL")
+                or not (militaryPromotionClasses[unit.PromotionClass]
+                    or unit.PromotionClass=="PROMOTION_CLASS_RECON")
+                or not (C.Finite(combat) and combat>0
+                    or C.Finite(ranged) and ranged>0) then return false end
+            for _,field in ipairs({"FoundCity","FoundReligion","BuildCharges",
+                "SpreadCharges","ReligiousHealCharges","ParkCharges","DisasterCharges",
+                "MakeTradeRoute","ExtractsArtifacts"}) do
+                if not zero(unit[field]) then return false end
+            end
+        end
+    end
+    return unitCount>0
+end
+-- @supports-effect EFFECT_ENABLE_UNIT_FAITH_PURCHASE
+effect.EFFECT_ENABLE_UNIT_FAITH_PURCHASE=function(r,rules,_,a,_,source)
+    if militaryFaithPurchaseRule(rules,a,source) then
+        C.Issue(r,"excluded_military_faith_purchase",source,a.Tag,"note")
+    else issue(r,"faith_purchase_scope_or_activation_unknown",source) end
+end
+-- A worship belief permits a religious building. It neither constructs the
+-- building nor supplies its yield in the candidate turn. Keep the exact
+-- database link as an unpriced opportunity until purchase legality, timing,
+-- city religion and the building's later effects can be observed.
+-- @supports-effect EFFECT_ADD_RELIGIOUS_BUILDING
+effect.EFFECT_ADD_RELIGIOUS_BUILDING=function(r,rules,_,a,_,source)
+    local belief=r.candidate and r.candidate.key
+    local args=C.Rows(rules,"ModifierArguments","ModifierId",source)
+    local defs=C.Rows(rules,"Modifiers","ModifierId",source)
+    local def=defs[1]
+    local dynamic=def and C.Rows(rules,"DynamicModifiers","ModifierType",def.ModifierType) or {}
+    local buildings=C.Rows(rules,"Buildings","BuildingType",a.BuildingType)
+    local building=buildings[1]
+    local linkCount=0
+    if belief then
+        for _,link in ipairs(C.Rows(rules,"BeliefModifiers","BeliefType",belief)) do
+            if link.ModifierId==source then linkCount=linkCount+1 end
+        end
+    end
+    local function zero(flag) return flag==0 or flag==false end
+    if r.candidate.kind~="Belief" or linkCount~=1
+        or not exactArgs(a,{BuildingType=true})
+        or type(a.BuildingType)~="string"
+        or not a.BuildingType:match("^BUILDING_[A-Z0-9_]+$")
+        or #args~=1 or args[1].Name~="BuildingType"
+        or args[1].Value~=a.BuildingType
+        or args[1].Type~="ARGTYPE_IDENTITY"
+        or args[1].Extra~=nil or args[1].SecondExtra~=nil
+        or #defs~=1 or def.ModifierType~="MODIFIER_PLAYER_RELIGION_ADD_RELIGIOUS_BUILDING"
+        or def.OwnerRequirementSetId~=nil or def.SubjectRequirementSetId~=nil
+        or not zero(def.RunOnce) or not zero(def.NewOnly)
+        or not zero(def.Permanent) or not zero(def.Repeatable)
+        or def.OwnerStackLimit~=nil or def.SubjectStackLimit~=nil
+        or #dynamic~=1 or dynamic[1].EffectType~="EFFECT_ADD_RELIGIOUS_BUILDING"
+        or dynamic[1].CollectionType~="COLLECTION_OWNER"
+        or #buildings~=1 or not C.Flag(building.EnabledByReligion)
+        or building.PrereqDistrict~="DISTRICT_HOLY_SITE"
+        or not zero(building.IsWonder) then
+        issue(r,"religious_building_unlock_rule_unknown",source,a.BuildingType)
+        return
+    end
+    potential(r,"religious_building_unlock_rule",source,
+        {beliefType=belief,buildingType=a.BuildingType,
+         activation="after_belief_selected",constructionStatus="unknown"},
+        "religious_building_purchase_and_yields_unresolved")
+end
 -- This percentage can already be present in GetAdjacencyYield. Only expose
 -- the raw rule and current readout; the unmodified base and rounding are not
 -- available for a candidate branch.
@@ -846,14 +949,34 @@ end
 effect.EFFECT_ADJUST_PLAYER_RESOURCE_ACCUMULATION_MODIFIER=function(r,_,_,a,x,source)
     resourceRule(r,a,x,source,"player_resource_accumulation_rule",false)
 end
-effect.EFFECT_ADD_RELIGIOUS_BELIEF_YIELD=function(r,_,_,a,x,source)
-    local n=amount(a)
-    if not C.Finite(n) or not six[a.YieldType] or type(a.BeliefYieldType)~="string" then
+local beliefYieldTypes={BELIEF_YIELD_PER_FOLLOWER=true,BELIEF_YIELD_PER_DISTRICT=true,
+    BELIEF_YIELD_PER_CITY=true,BELIEF_YIELD_PER_CITY_WITH_WONDER=true}
+-- @supports-effect EFFECT_ADD_RELIGIOUS_BELIEF_YIELD
+effect.EFFECT_ADD_RELIGIOUS_BELIEF_YIELD=function(r,rules,_,a,_,source)
+    local districtBased=a.BeliefYieldType=="BELIEF_YIELD_PER_DISTRICT"
+    local expected={Amount=true,BeliefYieldType=true,PerXItems=true,YieldType=true}
+    if districtBased then expected.DistrictType=true end
+    local n,per=tonumber(a.Amount),tonumber(a.PerXItems)
+    local rows=C.Rows(rules,"ModifierArguments","ModifierId",source)
+    local identity=true
+    for _,row in ipairs(rows) do
+        if row.Type~="ARGTYPE_IDENTITY" or row.Extra~=nil or row.SecondExtra~=nil then
+            identity=false;break
+        end
+    end
+    if not exactArgs(a,expected) or #rows~=(districtBased and 5 or 4)
+        or not identity or not C.Finite(n) or not C.Finite(per)
+        or per<1 or per~=math.floor(per) or not six[a.YieldType]
+        or not beliefYieldTypes[a.BeliefYieldType]
+        or districtBased and (type(a.DistrictType)~="string"
+            or not a.DistrictType:match("^DISTRICT_[A-Z0-9_]+$")) then
         issue(r,"belief_yield_rule_arguments_unknown",source);return
     end
-    potential(r,"belief_yield_rule",source,{cityID=x.city and x.city.id,
-        yieldType=a.YieldType,beliefYieldType=a.BeliefYieldType,
-        rawAmount=n,perXItems=tonumber(a.PerXItems),districtType=a.DistrictType},
+    -- The parameters describe a threshold rule. The owning religion, city
+    -- followers, eligible districts and final rounding are engine context.
+    potential(r,"belief_yield_rule",source,{yieldType=a.YieldType,
+        beliefYieldType=a.BeliefYieldType,rawAmount=n,perXItems=per,
+        districtType=a.DistrictType,targetScope="unresolved"},
         "belief_followers_and_scope_unverified")
 end
 -- @supports-effect EFFECT_ADJUST_BUILDING_YIELD_CHANGE
@@ -939,7 +1062,10 @@ local function modifier(r,rules,s,id,origin,depth,visited,inheritedContext,allow
     local a=C.Args(rules,"ModifierArguments","ModifierId",id)
     local e=dynamic.EffectType
     if e=="EFFECT_ADJUST_DISTRICT_YIELD_MODIFIER"
+        or e=="EFFECT_ENABLE_UNIT_FAITH_PURCHASE"
+        or e=="EFFECT_ADD_RELIGIOUS_BUILDING"
         or e=="EFFECT_TERRAIN_ADJACENCY"
+        or e=="EFFECT_ADD_RELIGIOUS_BELIEF_YIELD"
         or e=="EFFECT_ADJUST_BUILDING_YIELD_MODIFIERS_FOR_DISTRICT"
         or e=="EFFECT_ADJUST_DISTRICT_YIELD_BASED_ON_APPEAL"
         or e=="EFFECT_ADJUST_CITY_FREE_POWER"
@@ -1906,6 +2032,86 @@ local function envoy(r,rules,s,c)
     end
     issue(r,"envoy_bonus_economic_effects_unresolved",c.key)
 end
+-- Government Plaza and its government buildings (plus Queen's Bibliotheque)
+-- receive governor titles through GameModifiers, not their own modifier link.
+-- Expose the exact rule as an unpriced completion opportunity. A global
+-- major-player grant cannot be treated as an already awarded local title.
+local globalGovernorTitleTargets={
+    DISTRICT_GOVERNMENT="DISTRICT_GRANT_PLAYER_GOVERNOR_POINTS",
+    BUILDING_GOV_CITYSTATES="GOV_BUILDING_CITYSTATES_GRANT_GOVERNOR_POINTS",
+    BUILDING_GOV_CONQUEST="GOV_BUILDING_CONQUEST_GRANT_GOVERNOR_POINTS",
+    BUILDING_GOV_CULTURE="GOV_BUILDING_CULTURE_GRANT_GOVERNOR_POINTS",
+    BUILDING_GOV_FAITH="GOV_BUILDING_FAITH_GRANT_GOVERNOR_POINTS",
+    BUILDING_GOV_MILITARY="GOV_BUILDING_MILITARY_GRANT_GOVERNOR_POINTS",
+    BUILDING_GOV_SCIENCE="GOV_BUILDING_SCIENCE_GRANT_GOVERNOR_POINTS",
+    BUILDING_GOV_SPIES="GOV_BUILDING_SPIES_GRANT_GOVERNOR_POINTS",
+    BUILDING_GOV_TALL="GOV_BUILDING_TALL_GRANT_GOVERNOR_POINTS",
+    BUILDING_GOV_WIDE="GOV_BUILDING_WIDE_GRANT_GOVERNOR_POINTS",
+    BUILDING_QUEENS_BIBLIOTHEQUE="QUEENS_BIBLIOTHEQUE_GRANT_GOVERNOR_POINTS",
+}
+local function exactOff(v) return v==0 or v==false end
+local function exactOn(v) return v==1 or v==true end
+local function globalGovernorTitlePotential(r,rules,s,c)
+    local modifierId=globalGovernorTitleTargets[c.key]
+    if not modifierId then return end
+    local kind=c.kind=="District" and "DistrictType" or "BuildingType"
+    if (kind=="DistrictType" and c.kind~="District")
+        or (kind=="BuildingType" and c.kind~="Building" and c.kind~="Wonder") then return end
+    if not r._city or r._city.owner~=s.playerID then
+        issue(r,"global_governor_title_city_unknown",c.key);return
+    end
+    if not s.player or s.player.isMinor~=false then
+        issue(r,"global_governor_title_major_player_unknown",c.key);return
+    end
+    if not s.capabilities or s.capabilities.ownCitiesComplete~=true then
+        issue(r,"global_governor_title_baseline_unknown",c.key,"city_list_incomplete");return
+    end
+    local heldKey=kind=="DistrictType" and "districts" or "buildings"
+    local completeKey=kind=="DistrictType" and "districtsComplete" or "buildingsComplete"
+    for _,city in ipairs(cityContexts(s)) do
+        if city.owner~=s.playerID or city[completeKey]~=true or type(city[heldKey])~="table" then
+            issue(r,"global_governor_title_baseline_unknown",c.key,city.id);return
+        end
+        -- The global requirement is already true if any owned city holds the
+        -- target. Another copy cannot be treated as a new governor title.
+        if city[heldKey][c.key]==true then return end
+    end
+    local links=C.Rows(rules,"GameModifiers","ModifierId",modifierId)
+    local defs=C.Rows(rules,"Modifiers","ModifierId",modifierId)
+    local def=defs[1]
+    local dynamic=def and C.Rows(rules,"DynamicModifiers","ModifierType",def.ModifierType) or {}
+    local args=C.Rows(rules,"ModifierArguments","ModifierId",modifierId)
+    local setId=def and def.SubjectRequirementSetId
+    local sets=setId and C.Rows(rules,"RequirementSets","RequirementSetId",setId) or {}
+    local members=setId and C.Rows(rules,"RequirementSetRequirements","RequirementSetId",setId) or {}
+    local reqId=members[1] and members[1].RequirementId
+    local reqs=reqId and C.Rows(rules,"Requirements","RequirementId",reqId) or {}
+    local reqArgs=reqId and C.Rows(rules,"RequirementArguments","RequirementId",reqId) or {}
+    local expectedType=kind=="DistrictType" and "REQUIREMENT_PLAYER_HAS_DISTRICT"
+        or "REQUIREMENT_PLAYER_HAS_BUILDING"
+    if #links~=1 or #defs~=1 or not def or not setId
+        or def.OwnerRequirementSetId~=nil or def.OwnerStackLimit~=nil or def.SubjectStackLimit~=nil
+        or not exactOff(def.RunOnce) or not exactOff(def.NewOnly)
+        or not exactOn(def.Permanent) or not exactOff(def.Repeatable)
+        or #dynamic~=1 or dynamic[1].EffectType~="EFFECT_ADJUST_PLAYER_GOVERNOR_POINTS"
+        or dynamic[1].CollectionType~="COLLECTION_MAJOR_PLAYERS"
+        or #args~=1 or args[1].Name~="Delta" or args[1].Value~="1"
+        or args[1].Type~="ARGTYPE_IDENTITY" or args[1].Extra~=nil
+        or args[1].SecondExtra~=nil
+        or #sets~=1 or sets[1].RequirementSetType~="REQUIREMENTSET_TEST_ALL"
+        or #members~=1 or #reqs~=1 or reqs[1].RequirementType~=expectedType
+        or not exactOff(reqs[1].Inverse) or not exactOff(reqs[1].Reverse)
+        or not exactOff(reqs[1].Persistent) or not exactOff(reqs[1].Triggered)
+        or #reqArgs~=1 or reqArgs[1].Name~=kind or reqArgs[1].Value~=c.key
+        or reqArgs[1].Type~="ARGTYPE_IDENTITY" or reqArgs[1].Extra~=nil
+        or reqArgs[1].SecondExtra~=nil then
+        issue(r,"global_governor_title_rule_unknown",c.key,modifierId);return
+    end
+    potential(r,"global_governor_title_rule",modifierId,
+        {targetType=c.key,cityID=r._city.id,rawTitles=1,
+         subjectScope="major_players",activation="after_completion_unverified"},
+        "global_governor_title_settlement_unknown")
+end
 function E.Evaluate(rules,s,c,options)
     options=options or {}
     local r={schemaVersion=1,metadata=C.Copy(s.metadata or {}),candidate=C.Copy(c),
@@ -1955,6 +2161,9 @@ function E.Evaluate(rules,s,c,options)
                     else issue(r,"great_person_action_rule_missing",ruleKey) end
                 end
                 if #r.unlocks>0 then issue(r,"great_person_action_context_unresolved",ruleKey) end
+            end
+            if not repair and (c.kind=="District" or c.kind=="Building" or c.kind=="Wonder") then
+                globalGovernorTitlePotential(r,rules,s,c)
             end
             if c.kind=="Policy" or c.kind=="Government" then replaceModifierRoot(r,rules,s,c,root[3],root[2]) end
             if c.kind=="Government" and (not s.player or s.player.government~=c.key) then
