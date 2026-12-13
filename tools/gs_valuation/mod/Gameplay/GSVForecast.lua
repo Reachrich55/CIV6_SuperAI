@@ -350,6 +350,12 @@ local function completion(r,s,options)
             local cost=r.costs and r.costs[currency]
             if not nonnegative(cost) then return nil,"research_cost_unknown" end
             if cost==0 then return 0,"research_complete" end
+            local rates=s.player and s.player.researchRates
+            if rates then
+                local actual=rates[currency]
+                if not C.Finite(actual) or actual<=0 then return nil,"research_rate_unknown" end
+                return math.ceil(cost/actual),"observed_empire_"..currency
+            end
             local output=0
             for _,c in pairs(s.cities or {}) do
                 local y=c.yields and c.yields[currency]

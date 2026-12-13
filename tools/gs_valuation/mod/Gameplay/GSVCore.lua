@@ -73,6 +73,35 @@ end
 function C.Row(rules,name,field,key)
     for _,row in ipairs(rules[name] or {}) do if row[field]==key then return row end end
 end
+-- Keep a policy replacement in its actual slot. Moving other cards to
+-- create space would require a separate layout and a different baseline.
+function C.PolicySlots(rules,player,row)
+    if not player or player.policySlotsComplete~=true or type(player.policySlots)~="table"
+        or type(row.GovernmentSlotType)~="string" then return end
+    local defs={}
+    for _,def in ipairs(rules.GovernmentSlots or {}) do
+        local name=def.GovernmentSlotType
+        if type(name)~="string" or defs[name] or (not C.Flag(def.AllowsAnyPolicy)
+            and def.AllowsAnyPolicy~=false and def.AllowsAnyPolicy~=0) then return end
+        defs[name]=def
+    end
+    if not defs[row.GovernmentSlotType] then return end
+    local seen,held,out={},{},{}
+    for _,slot in ipairs(player.policySlots) do
+        local id,key=slot.slot,slot.policy
+        local name=slot.slotTypeName or slot.slotType
+        local def=defs[name]
+        if not def or not C.Finite(id) or id<0 or id~=math.floor(id) or seen[id] or
+            (key~=nil and (type(key)~="string" or held[key])) then return end
+        seen[id]=true
+        if key then held[key]=true end
+        if name==row.GovernmentSlotType or C.Flag(def.AllowsAnyPolicy) then
+            out[#out+1]={slotID=id,slotType=name,replaces=key}
+        end
+    end
+    table.sort(out,function(a,b) return a.slotID<b.slotID end)
+    return out,held[row.PolicyType]==true or (player.policies or {})[row.PolicyType]==true
+end
 function C.Args(rules,tableName,field,key)
     local out={};for _,r in ipairs(C.Rows(rules,tableName,field,key)) do out[r.Name]=r.Value end;return out
 end

@@ -1821,7 +1821,9 @@ local function replaceModifierRoot(r,rules,s,c,link,field)
                 target[bucket]=target[bucket] or {};C.Merge(target[bucket],values,-1)
             end
         end
-    elseif c.kind=="Policy" or c.kind=="Government" then issue(r,"replacement_not_specified",c.kind,c.key) end
+    elseif c.kind=="Government" or c.kind=="Policy" and not (r.policyPlan and r.policyPlan.status=="fill_empty_slot") then
+        issue(r,"replacement_not_specified",c.kind,c.key)
+    end
 end
 local function integer(n) return C.Finite(n) and n>=0 and n==math.floor(n) end
 local function citizenSource(r,rules,s,c)
@@ -2442,9 +2444,18 @@ local function envoy(r,rules,s,c)
         end
     end
     local state=c.baseline or {}
+    local limits=C.Rows(rules,"GlobalParameters","Name","INFLUENCE_TOKENS_MINIMUM_FOR_SUZERAIN")
+    local minimum=#limits==1 and tonumber(limits[1].Value)
+    if not integer(minimum) or minimum<1 then issue(r,"envoy_suzerainty_threshold_unknown",c.key)
+    else
+        r.envoyContest={minimum=minimum,afterMinimum=afterMinimum,shortfall=math.max(0,minimum-afterMinimum)}
+        if state.mostTokensVisible==true and integer(state.mostTokens) then
+            r.envoyContest.shortfallForLead=math.max(0,math.max(minimum,state.mostTokens+1)-afterMinimum)
+        end
+    end
     if state.suzerainStatus~="self" then
-        if state.mostTokensVisible==true and integer(state.mostTokens) and afterMinimum>=3
-            and afterMinimum>state.mostTokens then
+        if r.envoyContest and r.envoyContest.shortfallForLead==0
+            and (state.suzerainStatus=="none" or state.suzerainStatus=="other") then
             add(r,"metrics","SUZERAINTY_GAINED_MINIMUM",1,"envoy_visible_contest:"..c.key)
         else issue(r,"envoy_suzerainty_visibility_or_contest_unknown",c.key) end
     end
@@ -2743,6 +2754,8 @@ function E.Evaluate(rules,s,c,options)
         local repair=(c.kind=="Building" or c.kind=="Wonder")
             and c.parameters and c.parameters.repair==true
         if not row then issue(r,"unknown_candidate",c.kind,c.key)
+        elseif GSVDirectRules and GSVDirectRules.Prepare and GSVDirectRules.Prepare(rules,s,c,r,row)==false then
+            issue(r,"candidate_transition_unavailable",c.kind,c.key)
         else
             if repair then
                 local city=r._city

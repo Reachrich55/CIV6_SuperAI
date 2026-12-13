@@ -139,6 +139,13 @@ function panel.FormatResult(value)
             if option.adjacencyStatus=="unknown" then put(lines,"该工作格相邻加成未确认") end
         end
     end
+    if value.researchPlan then tree(lines,"研究成本、时代与解锁约束",value.researchPlan,0) end
+    if value.policyPlan then tree(lines,"政策槽位和被替换卡",value.policyPlan,0) end
+    if value.buildingPlan then tree(lines,"建筑队列、购买和条件收益",value.buildingPlan,0) end
+    if value.populationReference then tree(lines,"人口阈值和宜居需求参考",value.populationReference,0) end
+    if value.envoyContest then tree(lines,"宗主门槛与可见竞争差额",value.envoyContest,0) end
+    if value.tradeReference then tree(lines,"全程可见商路的距离和往返情景",value.tradeReference,0) end
+    if value.unusedPointScenarios then tree(lines,"伟人类别耗尽时的信仰转换情景",value.unusedPointScenarios,0) end
     if value.appealHousing then tree(lines,"社区住房（当前魅力预测）",value.appealHousing,0) end
     if value.aqueductHousing then tree(lines,"引水渠水源与区域住房",value.aqueductHousing,0) end
     if value.districtCapacity then tree(lines,"区域容量与下个解锁人口",value.districtCapacity,0) end
@@ -268,8 +275,13 @@ local function renderSelectors()
     else setText("GSVPlotText","本类别无需地块") end
     local candidate=candidates and candidates[candidateIndex]
     if candidate then
+        local p=candidate.parameters or {}
+        local target=" 地块="..scalar(candidate.plotID)
+        if candidate.kind=="Policy" and p.slotID~=nil then
+            target=" 槽位="..scalar(p.slotID).." 原卡="..scalar(p.replaces or "空")
+        end
         setText("GSVCandidateText",candidateIndex.."/"..#candidates.." "
-            ..scalar(candidate.key).." 地块="..scalar(candidate.plotID))
+            ..scalar(candidate.key)..target)
     else setText("GSVCandidateText",candidates and "0 项候选" or "尚未读取") end
 end
 local function resetResults(message)

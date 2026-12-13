@@ -392,6 +392,437 @@ local function localFertility(rules,s,c,r)
     if next(alternatives) then r.fertilityAlternatives=alternatives end
 end
 
+local function parameter(rules,name)
+    local row=single(rules,"GlobalParameters","Name",name)
+    local n=row and tonumber(row.Value)
+    if C.Finite(n) then return n end
+end
+local function eraNumber(rules,key)
+    if not prefix(key,"ERA_") then return end
+    local row=single(rules,"Eras","EraType",key)
+    if row and positive(row.ChronologyIndex) then return row.ChronologyIndex end
+end
+local function prereqs(row,s)
+    local result={}
+    for _,pair in ipairs({{"PrereqTech","knownTechs"},{"PrereqCivic","knownCivics"}}) do
+        local key=row[pair[1]]
+        if key then
+            local known=(s[pair[2]] or {})[key]
+            result[key]=known==true and "met" or known==false and "missing" or "unknown"
+        end
+    end
+    if next(result) then return result end
+end
+local function governmentForPolicy(rules,key)
+    local gov=single(rules,"Governments","PolicyToUnlock",key)
+    return gov and gov.GovernmentType
+end
+-- @supports-table Policies
+local function policyPlan(rules,s,c,r,row)
+    if type(row.GovernmentSlotType)~="string" then return end
+    local access=(s.player.policyAccess or {})[c.key] or {}
+    local info={requiredSlot=row.GovernmentSlotType,unlocked=access.unlocked,obsolete=access.obsolete,
+        prerequisites=prereqs(row,s),status="slot_state_unknown"}
+    if C.Flag(row.RequiresGovernmentUnlock) then
+        info.governmentUnlock=governmentForPolicy(rules,c.key)
+        info.requiresGovernmentUnlock=true
+    end
+    if C.Flag(row.ExplicitUnlock) then info.explicitUnlock=true end
+    r.policyPlan=info
+    local function stop(status)
+        info.status=status
+        invalid(r,status,c.key)
+        return false
+    end
+    local options,active=C.PolicySlots(rules,s.player,row)
+    if active or (s.player.policies or {})[c.key]==true then return stop("policy_already_active") end
+    if access.obsolete==true or access.unlocked==false or r.legality.status=="illegal" then
+        return stop("policy_not_available")
+    end
+    if not options then return stop("policy_slot_context_unknown") end
+    local params=c.parameters or {}
+    info.compatibleSlots=#options
+    local selected
+    for _,slot in ipairs(options) do
+        if (params.slotID==nil or slot.slotID==params.slotID)
+            and (params.replaces==nil or slot.replaces==params.replaces) then
+            if selected then return stop("policy_slot_selection_required") end
+            selected=slot
+        end
+    end
+    if not selected then return stop("policy_slot_mismatch") end
+    if selected.replaces~=params.replaces then return stop("policy_replacement_required") end
+    info.slotID=selected.slotID;info.slotType=selected.slotType;info.replaces=selected.replaces
+    info.status=selected.replaces and "replace_selected_card" or "fill_empty_slot"
+    info.usesWildcard=selected.slotType~=row.GovernmentSlotType
+    if access.unlocked~=true or access.obsolete~=false then invalid(r,"policy_access_unverified",c.key) end
+end
+
+-- @supports-table Technologies
+-- @supports-table Civics
+local function researchPlan(rules,s,c,r,row)
+    if not positive(row.Cost) then return end
+    local tech=c.kind=="Technology"
+    local currency=tech and "YIELD_SCIENCE" or "YIELD_CULTURE"
+    local known=(tech and s.knownTechs) or (not tech and s.knownCivics)
+    local repeatable=C.Flag(row.Repeatable)
+    local info={baseCost=row.Cost,subjectEra=row.EraType,gameEra=s.gameEra,currency=currency,
+        repeatable=repeatable,status="no_current_quote"}
+    r.researchPlan=info
+    if known and known[c.key]==true and not repeatable then
+        info.status="already_completed"
+        invalid(r,"research_already_completed",c.key)
+        return false
+    end
+    if r.legality.status=="illegal" then info.status="unavailable";return false end
+    local random=C.Row(rules,c.kind.."RandomCosts",c.kind.."Type",c.key)
+    local era,game=eraNumber(rules,row.EraType),eraNumber(rules,s.gameEra)
+    if era and game and positive(s.speedCostMultiplier) and not random and not repeatable then
+        local family=tech and "TECH" or "CIVIC"
+        local change=0
+        if era~=game then
+            change=parameter(rules,family.."_COST_PERCENT_CHANGE_"..(era>game and "AFTER" or "BEFORE").."_GAME_ERA")
+        end
+        if int(change) and change>=-100 then
+            info.eraChangePercent=change
+            info.speedAdjustedBase=row.Cost*s.speedCostMultiplier/100
+            info.referenceBeforeRounding=info.speedAdjustedBase*(100+change)/100
+        end
+    end
+    local preview=c.preview or {}
+    if amount(preview.researchCost) and amount(preview.researchProgress) and r.legality.status=="legal" then
+        info.observedCost=preview.researchCost;info.progress=preview.researchProgress
+        info.remaining=math.max(0,info.observedCost-info.progress)
+        info.status="observed_remaining"
+        if info.referenceBeforeRounding then info.quoteMinusReference=info.observedCost-info.referenceBeforeRounding end
+        local rate=(s.player.researchRates or {})[currency]
+        if amount(rate) then
+            info.empireRate=rate
+            if rate>0 then info.turnsAtCurrentRate=math.ceil(info.remaining/rate) end
+        end
+    elseif not amount(r.costs[currency]) then invalid(r,"research_quote_unavailable",c.key) end
+    if repeatable then
+        info.repeatCountStatus="unknown"
+        invalid(r,"repeat_research_effects_unverified",c.key)
+    end
+    if row.EmbarkUnitType then info.embarkUnitOpportunity=row.EmbarkUnitType end
+    if C.Flag(row.EmbarkAll) then info.generalEmbarkOpportunity=true end
+    if not tech and not repeatable then
+        local effects={}
+        for _,new in ipairs(C.Rows(rules,"Policies","PrereqCivic",c.key)) do
+            for _,link in ipairs(C.Rows(rules,"ObsoletePolicies","ObsoletePolicy",new.PolicyType)) do
+                if (s.player.policies or {})[link.PolicyType]==true then
+                    effects[link.PolicyType]={successor=new.PolicyType,
+                        requiresAvailableClass=link.RequiresAvailableGreatPersonClass,status="conditional_loss_not_subtracted"}
+                end
+            end
+        end
+        if next(effects) then
+            info.activeCardsAtRisk=effects
+            invalid(r,"civic_active_policy_transition_unverified",c.key)
+        end
+    end
+end
+
+local function buildingSite(rules,s,c,r,row,info)
+    local city=r._city
+    if C.Flag(row.InternalOnly) then info.internalOnly=true end
+    if C.Flag(row.Capital) then info.capitalRequired=true;info.isCapital=city.isCapital end
+    if C.Flag(row.RequiresReligion) then
+        info.requiresReligion=true
+        if int(s.player.religion) then info.hasFoundedReligion=s.player.religion>=0 end
+    end
+    if C.Flag(row.EnabledByReligion) then info.religionUnlockRequired=true end
+    if C.Flag(row.AllowsHolyCity) then
+        info.holyCityOpportunity="other_requirements_unknown"
+        if int(s.player.religion) and s.player.religion>=0 then
+            info.holyCityOpportunity="religion_already_founded"
+        end
+    end
+    if positive(row.MaxWorldInstances) then info.worldLimit=row.MaxWorldInstances end
+    if positive(row.MaxPlayerInstances) and (s.capabilities or {}).ownCitiesComplete==true then
+        local count=0
+        for _,other in pairs(s.cities or {}) do
+            local held=(other.buildings or {})[c.key]
+            if other.owner~=s.playerID or type(held)~="boolean" then count=nil;break end
+            if held then count=count+1 end
+        end
+        if count then info.remainingPlayerInstances=math.max(0,row.MaxPlayerInstances-count) end
+    end
+    if C.Flag(row.RequiresAdjacentRiver) then
+        local center=s.plots and s.plots[city.plotID]
+        info.requiresCityRiver=true
+        if owned(s,center,city.plotID) then info.cityOnRiver=center.river end
+    end
+    if not C.Flag(row.RequiresPlacement) then return end
+    local p=r._plot
+    local site={status="site_unknown"}
+    info.site=site
+    if not owned(s,p,c.plotID) or p.cityID~=city.id then return end
+    site.plotID=p.id;site.status="visible_conditions_only"
+    if C.Flag(row.RequiresRiver) then site.river=p.river end
+    if C.Flag(row.MustBeLake) then site.lake=p.lake end
+    if C.Flag(row.MustNotBeLake) and type(p.lake)=="boolean" then site.nonLake=not p.lake end
+    local ring=neighbors(s,p)
+    local function match(test)
+        if not ring then return "unknown" end
+        local complete=true
+        for _,adj in ipairs(ring) do
+            local found=test(adj)
+            if found==true then return "present" end
+            if found==nil then complete=false end
+        end
+        return complete and "absent" or "unknown"
+    end
+    if row.AdjacentDistrict then
+        local keys={[row.AdjacentDistrict]=true}
+        for _,sub in ipairs(C.Rows(rules,"DistrictReplaces","ReplacesDistrictType",row.AdjacentDistrict)) do
+            if type(sub.CivUniqueDistrictType)=="string" then keys[sub.CivUniqueDistrictType]=true end
+        end
+        site.district=row.AdjacentDistrict
+        site.districtContact=match(function(a)
+            if a.district~=nil then return keys[a.district]==true end
+        end)
+    end
+    if row.AdjacentResource then
+        site.resource=row.AdjacentResource
+        site.resourceContact=match(function(a)
+            if a.resource then return a.resource==row.AdjacentResource end
+        end)
+    end
+    if C.Flag(row.AdjacentToMountain) then site.mountainContact=match(function(a) return a.mountain end) end
+    if C.Flag(row.MustBeAdjacentLand) then
+        site.landContact=match(function(a) if type(a.water)=="boolean" then return not a.water end end)
+    end
+    if C.Flag(row.AdjacentCapital) then
+        site.capitalContact=match(function(a)
+            for _,own in pairs(s.cities or {}) do
+                if own.owner==s.playerID and own.isCapital==true then return own.plotID==a.id end
+            end
+        end)
+    end
+    -- Displacement starts on placement, before completion. The next work
+    -- assignment is unknown, so do not charge this gross loss to delta.
+    if p.district==false and p.worked==1 then
+        local lost={}
+        for _,yield in ipairs(C.YIELDS) do
+            local n=(p.yields or {})[yield]
+            if not C.Finite(n) then return end
+            lost[yield]=-n
+        end
+        site.grossPerTurnIfVacated=lost
+        if int(c.completionTurns) and c.completionTurns>=0 then
+            site.grossDuringBuildIfVacated={}
+            for k,v in pairs(lost) do site.grossDuringBuildIfVacated[k]=v*c.completionTurns end
+        end
+    end
+end
+
+-- @supports-table Buildings
+local function buildingPlan(rules,s,c,r,row)
+    local city=r._city
+    if not city or city.owner~=s.playerID or not positive(row.Cost) or not positive(s.speedCostMultiplier) then return end
+    local base=row.Cost*s.speedCostMultiplier/100
+    local info={baseProduction=row.Cost,speedAdjustedBase=base,status="static_reference_only",
+        prerequisites=prereqs(row,s),requiredDistrict=row.PrereqDistrict,trait=row.TraitType,
+        purchaseCurrency=row.PurchaseYield,governmentTier=row.GovernmentTierRequirement}
+    r.buildingPlan=info
+    if C.Flag(row.MustPurchase) then
+        info.purchaseRequired=true
+    elseif amount(c.productionCost) and amount(c.productionProgress) then
+        info.queueCost=c.productionCost;info.progress=c.productionProgress
+        info.remainingProduction=math.max(0,c.productionCost-c.productionProgress)
+        info.status="observed_queue"
+    end
+    if (c.parameters or {}).repair then
+        local percent=parameter(rules,"PILLAGE_BUILDING_REPAIR_PERCENT")
+        if amount(percent) and percent<=100 and (city.buildings or {})[c.key]==true
+            and (city.buildingPillaged or {})[c.key]==true then
+            info.repairReference=base*percent/100
+            info.repairPercent=percent
+        end
+        return
+    end
+    buildingSite(rules,s,c,r,row,info)
+    if info.queueCost then info.queueMinusBase=info.queueCost-base end
+    local prereq={}
+    for _,link in ipairs(C.Rows(rules,"BuildingPrereqs","Building",c.key)) do
+        local key=link.PrereqBuilding
+        if type(key)=="string" then
+            local held=(city.buildings or {})[key]
+            local via=held and key or nil
+            for _,sub in ipairs(C.Rows(rules,"BuildingReplaces","ReplacesBuildingType",key)) do
+                local other=(city.buildings or {})[sub.CivUniqueBuildingType]
+                if other==true then via=sub.CivUniqueBuildingType end
+                if other==nil then held=nil end
+            end
+            prereq[key]=via or (held==false and "absent" or "unknown")
+        end
+    end
+    if next(prereq) then info.prerequisiteHoldings=prereq end
+    if C.Flag(row.UnlocksGovernmentPolicy) then
+        local government=single(rules,"Governments","GovernmentType",s.player.government)
+        if government and government.Tier and government.Tier==row.GovernmentTierRequirement
+            and government.PolicyToUnlock and single(rules,"Policies","PolicyType",government.PolicyToUnlock) then
+            info.legacyPolicyIfGovernmentUnchanged=government.PolicyToUnlock
+        else info.legacyPolicyStatus="government_or_tier_unknown" end
+    end
+    if C.Flag(row.IsWonder) then
+        local unlock=row.PrereqTech and single(rules,"Technologies","TechnologyType",row.PrereqTech)
+            or row.PrereqCivic and single(rules,"Civics","CivicType",row.PrereqCivic)
+        local origin=unlock and eraNumber(rules,unlock.EraType)
+        local current=eraNumber(rules,s.player.currentEra)
+        local start=parameter(rules,"TOURISM_BASE_FROM_WONDER")
+        local perEra=parameter(rules,"TOURISM_ADVANCED_ERA_WONDER")
+        if origin and current and amount(start) and amount(perEra) then
+            info.wonderEra=unlock.EraType
+            info.tourismAtCurrentEra=start+math.max(0,current-origin)*perEra
+        end
+        local tiles=parameter(rules,"WONDER_FREE_TILES_UPON_COMPLETION")
+        if int(tiles) and tiles>=0 then info.freeTileRule=tiles end
+        local obsolete=eraNumber(rules,row.ObsoleteEra)
+        if obsolete and current then info.atOrPastObsoleteEra=current>=obsolete end
+        return
+    end
+    local currency=row.PurchaseYield
+    if currency=="YIELD_GOLD" or currency=="YIELD_FAITH" then
+        local price=((c.preview or {}).purchaseQuotes or {})[currency]
+        local balance=s.player[currency=="YIELD_GOLD" and "gold" or "faith"]
+        if amount(price) and price>0 then
+            info.purchaseQuote=price
+            if C.Finite(balance) then info.purchaseShortfall=math.max(0,price-balance) end
+        end
+        local multiplier=parameter(rules,"GOLD_PURCHASE_MULTIPLIER")
+        local equivalent=parameter(rules,"GOLD_EQUIVALENT_OTHER_YIELDS")
+        local divisor=parameter(rules,"PURCHASE_DIVISOR")
+        if currency=="YIELD_GOLD" and positive(multiplier) and positive(equivalent) and positive(divisor) then
+            info.goldReference=math.floor(base*multiplier*equivalent/divisor)*divisor
+            if info.purchaseQuote then info.quoteMinusGoldReference=price-info.goldReference end
+        end
+    end
+end
+
+-- These reference curves never replace the observed city threshold. Growth
+-- modifiers affect food accumulation, and may change again after a birth.
+local function populationContext(rules,s,c,r)
+    local city=r._city
+    local founding=c.kind=="Settlement" and r.settlementProjection
+    if not founding and (not city or city.owner~=s.playerID or city.id~=c.cityID) then return end
+    if founding then city=nil end
+    local pop=(founding or city).population
+    if not positive(pop) then return end
+    local info={population=pop,status="base_curves_only"}
+    local base=parameter(rules,"CITY_GROWTH_THRESHOLD")
+    local step=parameter(rules,"CITY_GROWTH_MULTIPLIER")
+    local power=parameter(rules,"CITY_GROWTH_EXPONENT")
+    if positive(base) and positive(step) and amount(power) and power>0 and power<=10 and positive(s.speedCostMultiplier) then
+        local function threshold(n)
+            return (base+step*n+n^power)*s.speedCostMultiplier/100
+        end
+        local value,nextValue=threshold(pop-1),threshold(pop)
+        if C.Finite(value) and C.Finite(nextValue) then
+            info.foodBeforeRounding=value
+            info.foodFloor=math.floor(value)
+            if city and amount(city.growthThreshold) then
+                info.foodObserved=city.growthThreshold
+                info.foodDifference=city.growthThreshold-info.foodFloor
+                if info.foodDifference==0 then info.nextFoodFloor=math.floor(nextValue) end
+            end
+        end
+    end
+    local per,free=parameter(rules,"CITY_POP_PER_AMENITY"),parameter(rules,"CITY_AMENITIES_FOR_FREE")
+    if positive(per) and int(free) and free>=0 then
+        local needed=math.max(0,math.ceil(pop/per)-free)
+        info.amenitiesBase=needed
+        if city and amount(city.amenitiesNeeded) then
+            info.amenitiesObserved=city.amenitiesNeeded
+            if needed==city.amenitiesNeeded then
+                info.extraAmenitiesAtNextBirth=math.max(0,math.ceil((pop+1)/per)-free)-needed
+            end
+        end
+    end
+    if founding then
+        local start,cap=parameter(rules,"LOYALTY_START"),parameter(rules,"LOYALTY_MAXIMUM")
+        if amount(start) and positive(cap) and start<=cap then
+            info.startLoyalty=start;info.loyaltyHeadroom=cap-start
+        end
+        local first=parameter(rules,"CULTURE_COST_FIRST_PLOT")
+        local factor=parameter(rules,"CULTURE_COST_LATER_PLOT_MULTIPLIER")
+        local exponent=parameter(rules,"CULTURE_COST_LATER_PLOT_EXPONENT")
+        if positive(first) and positive(factor) and amount(exponent) and exponent>0 and exponent<=10 then
+            local costs={}
+            for n=0,2 do costs[n+1]=first+factor*n^exponent end
+            info.borderCultureStandardBeforeRounding=costs
+        end
+    end
+    if c.kind=="Population" and owned(s,r._plot,c.plotID) and r._plot.cityID==city.id
+        and r._plot.district==false and int(r._plot.worked) and r._plot.worked>=0 then
+        local capacity=parameter(rules,"CITY_NORMAL_PLOT_WORKER_CAPACITY")
+        if positive(capacity) then info.freeNormalSlots=math.max(0,capacity-r._plot.worked) end
+    end
+    if info.foodFloor or info.amenitiesBase or info.startLoyalty or info.freeNormalSlots
+        or info.borderCultureStandardBeforeRounding then r.populationReference=info end
+end
+
+-- Path counts come only from a fully visible, contiguous route. These are
+-- isolated scenarios, not extra gold or a substitute for a duration quote.
+local function routeContext(rules,s,c,r)
+    local path=(c.preview or {}).visiblePath
+    if not path or not positive(path.edges) or not int(path.water) or path.water<0 or path.water>=path.edges
+        or not r._city or r._city.owner~=s.playerID or r._city.id~=c.cityID then return end
+    local info={edges=path.edges,water=path.water,status="visible_path_scenarios_only"}
+    local base=parameter(rules,"TRADE_ROUTE_TURN_DURATION_BASE")
+    if positive(base) and positive(s.speedCostMultiplier) then
+        local trip=2*path.edges
+        info.speedScaledBase=base*s.speedCostMultiplier/100
+        info.roundTripTurnsAtOneStep=trip
+        info.firstRoundTripEndAboveBase=trip*(math.floor(info.speedScaledBase/trip)+1)
+    end
+    for kind,key in pairs({base="BASE_RANGE",land="LAND_RANGE_REFUEL",water="WATER_RANGE_REFUEL"}) do
+        local range=parameter(rules,"TRADE_ROUTE_"..key)
+        if positive(range) then info[kind.."RangeMinusLength"]=range-path.edges end
+    end
+    local water=parameter(rules,"TRADE_ROUTE_TRANSPORTATION_EFFICIENCY_SCORE_WATER_TILE")
+    local domains=parameter(rules,"TRADE_ROUTE_TRANSPORTATION_EFFICIENCY_SCORE_MULTIPLE_DOMAINS")
+    if amount(water) then info.waterScoreComponent=water*path.water end
+    if amount(domains) and path.water>0 and path.water<path.edges-1 then info.mixedDomainScenario=domains end
+    local dest=(c.parameters or {}).destinationOwner
+    if int(dest) and dest>=0 and dest~=s.playerID then
+        local rate=parameter(rules,"TOURISM_TRADE_ROUTE_BONUS")
+        if amount(rate) then info.tourismPercentIfFirstMajorRoute=rate end
+    end
+    r.tradeReference=info
+end
+
+-- A missing timeline entry does not prove that a class is exhausted. Keep
+-- the counterfactual separate from spendable faith and the points vector.
+local function unusedPoints(rules,s,r)
+    local conversion
+    for k,n in pairs(r.delta.recurring) do
+        local class=k:match("^(GREAT_PERSON_CLASS_[A-Z0-9_]+)_POINTS$")
+        if class and C.Finite(n) and n~=0 then
+            conversion=conversion or parameter(rules,"FAITH_PER_UNUSED_GREAT_PERSON_POINT")
+            if not amount(conversion) then return end
+            local observed=(s.player.greatPersonPoints or {})[class]
+            local info={pointsChange=n,faithPerPoint=conversion,faithChangeIfAllUnused=n*conversion,
+                status="class_exhaustion_and_conversion_unverified"}
+            if observed and amount(observed.perTurn) and observed.perTurn+n>=0 then
+                info.beforeIfAllUnused=observed.perTurn*conversion
+                info.afterIfAllUnused=(observed.perTurn+n)*conversion
+            elseif n<0 then info.faithChangeIfAllUnused=nil end
+            r.unusedPointScenarios=r.unusedPointScenarios or {}
+            r.unusedPointScenarios[class]=info
+        end
+    end
+end
+
+function D.Prepare(rules,s,c,r,row)
+    if not s.player or not s.metadata or s.metadata.visibilityScope~="player" or s.playerID==nil then return end
+    if c.kind=="Policy" then return policyPlan(rules,s,c,r,row)
+    elseif c.kind=="Technology" or c.kind=="Civic" then return researchPlan(rules,s,c,r,row)
+    elseif c.kind=="Building" or c.kind=="Wonder" then buildingPlan(rules,s,c,r,row) end
+end
+
 function D.Apply(rules,s,c,r,options,add)
     if not s.metadata or s.metadata.visibilityScope~="player" or s.playerID==nil or not s.player then return end
     local city=r._city
@@ -422,6 +853,10 @@ function D.Apply(rules,s,c,r,options,add)
     elseif c.kind=="Technology" or c.kind=="Civic" then research(rules,s,c,r)
     elseif c.kind=="Policy" or c.kind=="Government" then policyCost(rules,s,c,r)
     elseif c.kind=="Population" or c.kind=="Settlement" then adjacency(rules,s,c,r) end
+    unusedPoints(rules,s,r)
+    if c.kind=="TradeRoute" then routeContext(rules,s,c,r) end
+    if c.kind=="Population" or c.kind=="Settlement" or c.kind=="Building" or c.kind=="District"
+        or c.kind=="Wonder" then populationContext(rules,s,c,r) end
     if options.fertilityEvent~=nil then fertility(rules,s,c,r,options.fertilityEvent)
     elseif c.kind=="Improvement" or c.kind=="Settlement" or c.kind=="Population" then
         localFertility(rules,s,c,r)

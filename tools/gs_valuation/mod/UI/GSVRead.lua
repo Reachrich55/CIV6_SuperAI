@@ -16,7 +16,7 @@ local TABLES={"Yields","GlobalParameters","GameSpeeds","Difficulties","Eras","St
  "Projects","Projects_XP2","Project_YieldConversions","Project_GreatPersonPoints","Project_BuildingCosts","ProjectModifiers","ProjectCompletionModifiers",
  "Units","Units_XP2","UnitOperations","Unit_BuildingPrereqs","Unit_ResourceCosts","UnitAbilities","UnitAbilityModifiers",
  "Technologies","TechnologyPrereqs","TechnologyModifiers","Boosts","Civics","CivicPrereqs","CivicModifiers",
- "Policies","PolicyModifiers","Governments","GovernmentModifiers","GovernmentSlots","Government_SlotCounts",
+ "Policies","PolicyModifiers","ObsoletePolicies","Governments","GovernmentModifiers","GovernmentSlots","Government_SlotCounts",
  "Governors","GovernorPromotions","GovernorPromotionModifiers","GovernorPromotionPrereqs","GovernorPromotionSets",
  "Beliefs","BeliefModifiers","Religions","GreatPersonClasses","GreatPersonIndividuals","GreatPersonIndividualActionModifiers",
  "GreatPersonIndividualBirthModifiers","GreatPersonIndividualIconModifiers","Civilizations","CivilizationTraits",
@@ -914,8 +914,12 @@ function R.Snapshot(playerID,options)
     local unlockCost=call(culture,"GetCostToUnlockPolicies")
     if GSVCore.Finite(unlockCost) and unlockCost>=0 then s.player.policyUnlockCost=unlockCost end
     local unknownTech,unknownCivic=false,false
-    -- These quotes can change within a turn. Keep the observation in the
-    -- signature and never ask for the roll of a locked future technology.
+    -- Capture rates and available quotes once per snapshot, including in
+    -- its signature. Locked subjects must not expose hidden random costs.
+    s.player.researchRates={}
+    local science,cultureRate=call(techs,"GetScienceYield"),call(culture,"GetCultureYield")
+    if GSVCore.Finite(science) then s.player.researchRates.YIELD_SCIENCE=science end
+    if GSVCore.Finite(cultureRate) then s.player.researchRates.YIELD_CULTURE=cultureRate end
     local randomKeys,quotes={},{}
     for _,kind in ipairs({"Technology","Civic"}) do
         for _,rule in ipairs(rules[kind.."RandomCosts"] or {}) do
@@ -926,12 +930,12 @@ function R.Snapshot(playerID,options)
     local count=0
     local function recordQuote(system,row,tech)
         local key=row.TechnologyType or row.CivicType
-        if not randomKeys[key] then return end
         count=count+1
-        if count>64 then issue(s,"RANDOM_RESEARCH_LIMIT","Too many random research subjects");return end
+        if count>256 then issue(s,"RESEARCH_QUOTE_LIMIT","Too many research subjects");return end
         local allowed=call(system,tech and "CanResearch" or "CanProgress",row.Index)
         local quote={}
         quotes[key]=quote
+        if randomKeys[key] then s.player.randomResearchQuotes[key]=quote end
         if allowed==true or allowed==false or allowed==0 or allowed==1 then quote.allowed=flag(allowed) end
         if quote.allowed then
             local cost=call(system,tech and "GetResearchCost" or "GetCultureCost",row.Index)
@@ -941,7 +945,8 @@ function R.Snapshot(playerID,options)
             end
         end
     end
-    s.player.randomResearchQuotes=quotes
+    s.player.randomResearchQuotes={}
+    s.player.researchQuotes=quotes
     -- Limit additional local-player reads to technologies referenced by public actions.
     local actionIDs,targets={},{}
     for _,action in ipairs(rules.GreatPersonIndividualActionModifiers or {}) do
@@ -979,6 +984,16 @@ function R.Snapshot(playerID,options)
         and governmentIndex==math.floor(governmentIndex)
         and (governmentIndex==-1 or governmentIndex>=0 and type(s.player.government)=="string")
     local policySlotCount=call(culture,"GetNumPolicySlots")
+    s.player.policyAccess={}
+    for i,row in ipairs(rules.Policies) do
+        if i>256 then issue(s,"POLICY_ACCESS_LIMIT","Too many policy subjects");break end
+        local access={}
+        for k,method in pairs({unlocked="IsPolicyUnlocked",obsolete="IsPolicyObsolete"}) do
+            local v=call(culture,method,row.Hash)
+            if v==false or v==true or v==0 or v==1 then access[k]=flag(v) end
+        end
+        s.player.policyAccess[row.PolicyType]=access
+    end
     if type(policySlotCount)=="number" and policySlotCount==math.floor(policySlotCount)
         and policySlotCount>=0 and policySlotCount<=MAX_POLICY_SLOTS then
         local slotsComplete=true
@@ -989,7 +1004,9 @@ function R.Snapshot(playerID,options)
                 or policyIndex< -1 or policyIndex>=0 and not key then
                 slotsComplete=false
             end
-            s.player.policySlots[#s.player.policySlots+1]={slot=i,policy=key,slotType=call(culture,"GetSlotType",i)}
+            local slotType=call(culture,"GetSlotType",i)
+            s.player.policySlots[#s.player.policySlots+1]={slot=i,policy=key,slotType=slotType,
+                slotTypeName=typeName("GovernmentSlots",slotType,"GovernmentSlotType")}
             if key then s.player.policies[key]=true end
         end
         s.player.policySlotsComplete=slotsComplete
@@ -1226,6 +1243,26 @@ local function quoteProduction(city,row,kind)
     end
     return out
 end
+local function visibleRoute(snapshot,city,dest,path)
+    if type(path)~="table" or #path<2 or #path>256 or city.plotID==nil or path[1]~=city.plotID then return end
+    local previous,water=nil,0
+    for i=1,#path do
+        local p=snapshot.plots[path[i]]
+        if not p or p.id~=path[i] or p.visible~=true then return end
+        if previous then
+            local adjacent=false
+            for _,id in ipairs(previous.neighbors or {}) do if id==p.id then adjacent=true;break end end
+            if not adjacent then return end
+        end
+        if i>1 and i<#path then
+            if type(p.water)~="boolean" then return end
+            if p.water then water=water+1 end
+        end
+        previous=p
+    end
+    if previous.cityCenterOwner~=dest.owner or previous.cityCenterID~=dest.id then return end
+    return {edges=#path-1,water=water}
+end
 local function add(out,candidate)
     if #out>=MAX_CANDIDATES then return false end
     candidate.legality=candidate.legality or legal(nil,"unavailable")
@@ -1367,27 +1404,16 @@ function R.Candidates(snapshot,kind,subject)
                         elseif kind=="District" or kind=="Wonder" then c.legality=legal(nil,"placement_required") end
                     end
                 elseif kind=="Technology" or kind=="Civic" then
-                    local system=call(player,kind=="Technology" and "GetTechs" or "GetCulture")
-                    local randomized=GSVCore.Row(rules,kind.."RandomCosts",kind.."Type",c.key)
-                    if randomized then
-                        local quote=(snapshot.player.randomResearchQuotes or {})[c.key] or {}
-                        c.legality=legal(quote.allowed,"official_research_query")
-                        if quote.allowed and quote.cost and quote.progress then
-                            c.costs[kind=="Technology" and "YIELD_SCIENCE" or "YIELD_CULTURE"]=math.max(0,quote.cost-quote.progress)
-                            c.preview={researchCost=quote.cost,researchProgress=quote.progress}
-                        end
-                    else
-                        c.legality=legal(call(system,kind=="Technology" and "CanResearch" or "CanProgress",row.Index),"official_research_query")
-                        local cost=call(system,kind=="Technology" and "GetResearchCost" or "GetCultureCost",row.Index)
-                        local progress=call(system,kind=="Technology" and "GetResearchProgress" or "GetCulturalProgress",row.Index)
-                        if GSVCore.Finite(cost) and cost>=0 and GSVCore.Finite(progress) and progress>=0 then
-                            c.costs[kind=="Technology" and "YIELD_SCIENCE" or "YIELD_CULTURE"]=math.max(0,cost-progress)
-                        end
+                    local quote=(snapshot.player.researchQuotes or {})[c.key] or {}
+                    c.legality=legal(quote.allowed,"official_research_query")
+                    if quote.allowed and quote.cost and quote.progress then
+                        c.costs[kind=="Technology" and "YIELD_SCIENCE" or "YIELD_CULTURE"]=math.max(0,quote.cost-quote.progress)
+                        c.preview={researchCost=quote.cost,researchProgress=quote.progress}
                     end
                 elseif kind=="Policy" then
-                    local culture=call(player,"GetCulture")
-                    local unlocked=call(culture,"IsPolicyUnlocked",row.Hash)
-                    local obsolete=call(culture,"IsPolicyObsolete",row.Hash)
+                    local access=(snapshot.player.policyAccess or {})[key] or {}
+                    local unlocked,obsolete=access.unlocked,access.obsolete
+                    c.parameters.slotID=params.slotID
                     c.parameters.replaces=params.replaces
                     if unlocked==false or obsolete==true then c.legality=legal(false,"policy_unlock_or_obsolete")
                     else c.legality=legal(nil,"slot_and_change_cost_require_validation") end
@@ -1486,7 +1512,25 @@ function R.Candidates(snapshot,kind,subject)
                         c.legality=legal(false,"governor_appointment_query")
                     else c.legality=legal(nil,"governor_appointment_and_assignment_unverified") end
                 end
-                if not add(out,c) then return nil,candidateLimit() end
+                local expanded=false
+                if kind=="Policy" and c.legality.status~="illegal" then
+                    local slots,active=GSVCore.PolicySlots(rules,snapshot.player,row)
+                    if active then c.legality=legal(false,"policy_already_active")
+                    elseif slots then
+                        for _,slot in ipairs(slots) do
+                            if (params.slotID==nil or slot.slotID==params.slotID)
+                                and (params.replaces==nil or params.replaces==slot.replaces) then
+                                local option=GSVCore.Copy(c)
+                                option.parameters=slot
+                                if slot.replaces then option.parameters.replacementActivity="active" end
+                                if not add(out,option) then return nil,candidateLimit() end
+                                expanded=true
+                            end
+                        end
+                        if not expanded then c.legality=legal(false,"no_compatible_single_slot") end
+                    end
+                end
+                if not expanded and not add(out,c) then return nil,candidateLimit() end
             end
         end
     elseif kind=="Population" then
@@ -1705,11 +1749,12 @@ function R.Candidates(snapshot,kind,subject)
                     parameters={destinationOwner=dest.owner,destinationCityID=dest.id,unitID=params.unitID},
                     legality=legal(nil,"trader_or_route_path_unverified"),
                     preview={source="official_ui",validation="not_runtime_verified",originYields={},originComponents={}}}
+                local origin=snapshot.cities[cityID]
                 local ownDestination=dest.owner==owner and snapshot.cities[dest.id] or nil
                 c.preview.districtTradeRouteRules={source="District_TradeRouteYields",
                     rowCount=#(rules.District_TradeRouteYields or {}),
                     branch=dest.owner==owner and "domestic" or "international",
-                    originDistrictsComplete=city.districtsComplete==true,
+                    originDistrictsComplete=origin and origin.districtsComplete==true or false,
                     destinationDistrictsComplete=ownDestination and ownDestination.districtsComplete==true or false,
                     status=dest.owner==owner and "base_rule_potential_not_settled"
                         or "foreign_district_state_unknown"}
@@ -1717,6 +1762,7 @@ function R.Candidates(snapshot,kind,subject)
                 c.parameters.routeAllowed=allowed
                 if allowed==false then c.legality=legal(false,"TradeManager.CanStartRoute") end
                 if path==nil then c.preview.routePath="unknown" else c.preview.routePath="available" end
+                if origin then c.preview.visiblePath=visibleRoute(snapshot,origin,dest,path) end
                 if unit and UnitOperationTypes and UnitOperationTypes.MAKE_TRADE_ROUTE then
                     local args={}
                     args[UnitOperationTypes.PARAM_X0]=dest.x
@@ -1803,6 +1849,9 @@ function R.Candidates(snapshot,kind,subject)
         end
     else return nil,{code="UNKNOWN_CANDIDATE_KIND",message=tostring(kind)} end
     table.sort(out,function(a,b)
+        if a.kind=="Policy" and a.key==b.key then
+            return (tonumber(a.parameters.slotID) or -1)<(tonumber(b.parameters.slotID) or -1)
+        end
         local ak=tostring(a.key or "")..":"..tostring(a.plotID or "")
         local bk=tostring(b.key or "")..":"..tostring(b.plotID or "")
         return ak<bk
