@@ -117,6 +117,12 @@ function panel.FormatResult(value)
         .." 覆盖="..scalar(coverage.status).." 验证="..scalar(coverage.validation))
     put(lines,"提示：partial 结果未列出的收益为 unknown；所有模型增量仍需游戏结算对拍。")
     local forecast=value.forecast or {}
+    if value.cityCenter then
+        vector(lines,"建城中心基础预测（不含人口和宫殿）",value.cityCenter.baseAfter,false,true)
+        tree(lines,"中心地块相对原地形变化",value.cityCenter.terrainChange,0)
+    end
+    if value.powerProjection then tree(lines,"电力与燃料情景（未结算）",value.powerProjection,0) end
+    if value.specialist then tree(lines,"在岗专家读数与岗位收益变化",value.specialist,0) end
     for _,rule in ipairs(value.rulePotentials or {}) do
         if rule.kind=="settlement_water_housing" then
             local water={RIVER_LAKE="淡水",COAST="沿海",NO_WATER="无水"}
@@ -150,6 +156,8 @@ function panel.FormatResult(value)
     vector(lines,"模型一次性边际",delta.oneTime,coverage.complete==true,false)
     tree(lines,"建设期边际",delta.duringConstruction,0)
     tree(lines,"其他经济指标",delta.metrics,0)
+    if value.regional then tree(lines,"区域覆盖与重叠",value.regional,0) end
+    if value.attachmentPaths then tree(lines,"附加修正路径",value.attachmentPaths,0) end
     tree(lines,"跨城归属",delta.byCity,0)
     tree(lines,"地块归属",delta.byPlot,0)
     tree(lines,"各币种成本",value.costs,0)

@@ -817,6 +817,61 @@ local function collectPlot(plot,snapshot,visibility,resources)
     end
     snapshot.plots[id]=p
 end
+-- Only project distances between our own regional sources and city centres.
+-- Engine distance handles wrapped maps. Never substitute planar coordinates.
+local function regionalDistances(s)
+    local regional,remaining={},4096
+    for _,row in ipairs(rules.Buildings) do
+        if row.PrereqDistrict and (tonumber(row.RegionalRange) or 0)>0 then regional[row.PrereqDistrict]=true end
+    end
+    for _,row in ipairs(rules.DistrictReplaces or {}) do
+        if regional[row.ReplacesDistrictType] and row.CivUniqueDistrictType then regional[row.CivUniqueDistrictType]=true end
+    end
+    local ids=GSVCore.Keys(s.cities)
+    for _,id in ipairs(ids) do
+        for _,district in ipairs(s.cities[id].districtInstances or {}) do
+            local p=s.plots[district.plotID]
+            if regional[district.key] and p and p.visible and p.owner==s.playerID and p.cityID==id then
+                district.cityDistances={}
+                for _,target in ipairs(ids) do
+                    if remaining<=0 then issue(s,"REGIONAL_DISTANCE_LIMIT","City distance budget reached");return end
+                    remaining=remaining-1
+                    local center=s.cities[target]
+                    local distance=static(Map,"GetPlotDistance",p.x,p.y,center.x,center.y)
+                    if GSVCore.Finite(distance) and distance>=0 and distance==math.floor(distance) then
+                        district.cityDistances[tostring(target)]=distance
+                    end
+                end
+            end
+        end
+    end
+end
+local function metMinorStates(owner)
+    local out={}
+    local player=Players[owner]
+    local diplomacy,influence=call(player,"GetDiplomacy"),call(player,"GetInfluence")
+    local minors=static(PlayerManager,"GetAliveMinors")
+    if type(minors)~="table" or #minors>128 then return out end
+    for _,minor in ipairs(minors) do
+        local id=call(minor,"GetID")
+        if id and flag(call(diplomacy,"HasMet",id)) then
+            local system=call(minor,"GetInfluence")
+            local suzerain=call(system,"GetSuzerain")
+            local known=suzerain==owner or suzerain==-1 or
+                (type(suzerain)=="number" and flag(call(diplomacy,"HasMet",suzerain)))
+            local state={tokens=call(system,"GetTokensReceived",owner),
+                leaderType=call(PlayerConfigurations and PlayerConfigurations[id],"GetLeaderTypeName"),
+                suzerainStatus=suzerain==owner and "self" or suzerain==-1 and "none"
+                    or known and type(suzerain)=="number" and "other" or "unknown"}
+            if known then state.suzerainPlayerID=suzerain end
+            local war=call(diplomacy,"IsAtWarWith",id)
+            if war==true or war==false or war==0 or war==1 then state.atPeace=not flag(war) end
+            out[#out+1]={id=id,baseline=state,canGive=call(influence,"CanGiveTokensToPlayer",id)}
+        end
+    end
+    table.sort(out,function(a,b) return a.id<b.id end)
+    return out
+end
 function R.Snapshot(playerID,options)
     local scoped,scopeError=playerScope(playerID)
     if not scoped then return nil,scopeError end
@@ -980,6 +1035,7 @@ function R.Snapshot(playerID,options)
     local citiesOk,citiesError=members(call(player,"GetCities"),function(city) collectCity(city,s) end)
     if not citiesOk then return nil,{code="CITY_SNAPSHOT_UNAVAILABLE",message=citiesError} end
     s.capabilities.ownCitiesComplete=true
+    s.player.metMinors=metMinorStates(playerID)
     for _,city in pairs(s.cities) do
         if city.isCapital==true and city.continent then s.player.capitalContinent=city.continent;break end
     end
@@ -1007,6 +1063,7 @@ function R.Snapshot(playerID,options)
             end
         end
     end
+    regionalDistances(s)
     -- This global getter may materialize a large engine-owned graph, and its
     -- membership is incomplete anyway. Do not enumerate it on the hot path.
     s.player.activeModifiersObserved={}
@@ -1247,6 +1304,18 @@ function R.Candidates(snapshot,kind,subject)
                         end
                         if kind=="Building" and snapshot.cities[cityID]
                             and snapshot.cities[cityID].buildingPillaged[key]==true then c.parameters.repair=true end
+                        if kind=="Wonder" and params.plotID~=nil and (tonumber(row.RegionalRange) or 0)>0 then
+                            local p=snapshot.plots[params.plotID]
+                            if p and p.visible and p.owner==owner and p.cityID==cityID then
+                                c.preview.cityDistances={}
+                                for id,target in pairs(snapshot.cities) do
+                                    local d=static(Map,"GetPlotDistance",p.x,p.y,target.x,target.y)
+                                    if GSVCore.Finite(d) and d>=0 and d==math.floor(d) then
+                                        c.preview.cityDistances[tostring(id)]=d
+                                    end
+                                end
+                            end
+                        end
                         if kind=="District" and params.plotID~=nil then
                             local known=snapshot.plots[params.plotID]
                             if known and known.visible then
@@ -1627,26 +1696,11 @@ function R.Candidates(snapshot,kind,subject)
             end
         end
     elseif kind=="Envoy" then
-        local diplomacy=call(player,"GetDiplomacy")
-        local influence=call(player,"GetInfluence")
-        if PlayerManager and PlayerManager.GetAliveMinors then
-            for _,minor in ipairs(static(PlayerManager,"GetAliveMinors") or {}) do
-                local id=call(minor,"GetID")
-                if id and flag(call(diplomacy,"HasMet",id)) then
-                    local minorInfluence=call(minor,"GetInfluence")
-                    local suzerain=call(minorInfluence,"GetSuzerain")
-                    local knownSuzerain=suzerain==owner or suzerain==-1 or
-                        (type(suzerain)=="number" and flag(call(diplomacy,"HasMet",suzerain)))
-                    local state={tokens=call(minorInfluence,"GetTokensReceived",owner),
-                        suzerainStatus=suzerain==owner and "self" or suzerain==-1 and "none"
-                            or knownSuzerain and type(suzerain)=="number" and "other" or "unknown"}
-                    if knownSuzerain then state.suzerainPlayerID=suzerain end
-                    if not add(out,{kind=kind,key=tostring(id),
-                        parameters={minorPlayerID=id},baseline=state,
-                        costs={ENVOY=1},
-                        legality=legal(call(influence,"CanGiveTokensToPlayer",id),
-                            "Influence.CanGiveTokensToPlayer")}) then return nil,candidateLimit() end
-                end
+        for _,minor in ipairs(snapshot.player.metMinors or {}) do
+            if not add(out,{kind=kind,key=tostring(minor.id),
+                parameters={minorPlayerID=minor.id},baseline=GSVCore.Copy(minor.baseline),
+                costs={ENVOY=1},legality=legal(minor.canGive,"Influence.CanGiveTokensToPlayer")}) then
+                return nil,candidateLimit()
             end
         end
     elseif kind=="GreatPerson" then

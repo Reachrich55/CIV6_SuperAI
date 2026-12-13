@@ -87,7 +87,7 @@ local function tableYields(r,rules,tableName,field,key,amount,cityID,plotID)
         end
     end
 end
-local function staticRow(r,rules,tableName,field,key,cityID)
+local function staticRow(r,rules,tableName,field,key,cityID,regional)
     local row=C.Row(rules,tableName,field,key)
     if not row then issue(r,"missing_rule",tableName,key);return end
     local function number(name)
@@ -110,7 +110,7 @@ local function staticRow(r,rules,tableName,field,key,cityID)
         if housing then add(r,"metrics","HOUSING",housing/divisor,tableName..":"..key,cityID) end
     end
     local amenities=number("Entertainment")
-    if amenities and amenities~=0 then add(r,"metrics","AMENITIES",amenities,tableName..":"..key,cityID) end
+    if not regional and amenities and amenities~=0 then add(r,"metrics","AMENITIES",amenities,tableName..":"..key,cityID) end
     local maintenance=number("Maintenance")
     if maintenance and maintenance~=0 then
         if maintenance<0 then issue(r,"invalid_static_rule_amount",tableName..":"..key,"Maintenance")
@@ -1119,6 +1119,25 @@ local function modifier(r,rules,s,id,origin,depth,visited,inheritedContext,allow
     visited[id]=true
     local a=C.Args(rules,"ModifierArguments","ModifierId",id)
     local e=dynamic.EffectType
+    if e=="EFFECT_ATTACH_MODIFIER" or depth>0 then
+        local seen={}
+        local rows=C.Rows(rules,"ModifierArguments","ModifierId",id)
+        local invalid=#C.Rows(rules,"Modifiers","ModifierId",id)~=1
+            or #C.Rows(rules,"DynamicModifiers","ModifierType",def.ModifierType)~=1
+            or def.OwnerStackLimit~=nil or def.SubjectStackLimit~=nil
+            or C.Flag(def.RunOnce) or C.Flag(def.Repeatable) or C.Flag(def.Permanent) or C.Flag(def.NewOnly)
+        for _,arg in ipairs(rows) do
+            if type(arg.Name)~="string" or seen[arg.Name] or arg.Value==nil
+                or (arg.Type and arg.Type~="ARGTYPE_IDENTITY") or arg.Extra~=nil or arg.SecondExtra~=nil then
+                invalid=true;break
+            end
+            seen[arg.Name]=true
+        end
+        if e=="EFFECT_ATTACH_MODIFIER" and (#rows~=1 or type(a.ModifierId)~="string" or a.ModifierId=="") then
+            invalid=true
+        end
+        if invalid then issue(r,"attachment_shape_or_lifetime_unknown",id);visited[id]=nil;return end
+    end
     if e=="EFFECT_ADJUST_DISTRICT_YIELD_MODIFIER"
         or e=="EFFECT_ENABLE_UNIT_FAITH_PURCHASE"
         or e=="EFFECT_ADD_RELIGIOUS_BUILDING"
@@ -1186,6 +1205,28 @@ local function modifier(r,rules,s,id,origin,depth,visited,inheritedContext,allow
         end
         if capital and not uncertain then contexts[1]={snapshot=s,city=capital}
         else issue(r,"capital_city_context_unknown",id) end
+    elseif dynamic.CollectionType=="COLLECTION_ALL_CITIES" and e=="EFFECT_ATTACH_MODIFIER"
+        and r.candidate.kind=="Wonder" and ownerCity and depth==0 then
+        -- A wonder's "city has this building" condition must be checked in
+        -- the completed branch. Never mutate the original city or its plots.
+        local setID=def.SubjectRequirementSetId
+        local links=C.Rows(rules,"RequirementSetRequirements","RequirementSetId",setID)
+        local rid=links[1] and links[1].RequirementId
+        local req=C.Rows(rules,"Requirements","RequirementId",rid)
+        local args=C.Rows(rules,"RequirementArguments","RequirementId",rid)
+        local key=r.candidate.key
+        if not setID or #links~=1 or #req~=1 or req[1].RequirementType~="REQUIREMENT_CITY_HAS_BUILDING"
+            or C.Flag(req[1].Inverse) or #args~=1 or args[1].Name~="BuildingType" or args[1].Value~=key
+            or args[1].Type~="ARGTYPE_IDENTITY" or ownerCity.owner~=s.playerID
+            or (ownerCity.buildings or {})[key]~=false or not ownerPlot or ownerPlot.visible~=true
+            or ownerPlot.cityID~=ownerCity.id or ownerPlot.owner~=s.playerID then
+            issue(r,"wonder_attachment_scope_unknown",id)
+        else
+            local projected={}
+            for k,v in pairs(ownerCity) do projected[k]=v end
+            projected.buildings=C.Copy(ownerCity.buildings);projected.buildings[key]=true
+            contexts[1]={snapshot=s,city=projected,completedWonderPlot=ownerPlot.id}
+        end
     elseif dynamic.CollectionType=="COLLECTION_PLAYER_CITIES" or dynamic.CollectionType=="COLLECTION_ALL_CITIES" then
         for _,city in ipairs(cityContexts(s)) do contexts[#contexts+1]={snapshot=s,city=city,plot=r._plot} end
         if dynamic.CollectionType=="COLLECTION_ALL_CITIES" then
@@ -1230,6 +1271,7 @@ local function modifier(r,rules,s,id,origin,depth,visited,inheritedContext,allow
         else
         for _,plot in pairs(s.plots or {}) do
             if plot.owner==s.playerID and plot.visible
+                and not (inheritedContext and inheritedContext.completedWonderPlot==plot.id)
                 and (dynamic.CollectionType~="COLLECTION_CITY_PLOT_YIELDS" or plot.cityID==ownerCity.id)
                 and (dynamic.CollectionType~="COLLECTION_SINGLE_PLOT_YIELDS" or plot.id==ownerPlot.id) then
                 contexts[#contexts+1]={snapshot=s,city=s.cities[plot.cityID],plot=plot}
@@ -1240,18 +1282,30 @@ local function modifier(r,rules,s,id,origin,depth,visited,inheritedContext,allow
     else issue(r,"unsupported_modifier_collection",id,dynamic.CollectionType)
     end
     for _,x in ipairs(contexts) do
-        local own=Q.Evaluate(rules,def.OwnerRequirementSetId,x,r)
+        local ownerContext=inheritedContext or x
+        if not inheritedContext and e=="EFFECT_ATTACH_MODIFIER" then
+            ownerContext={snapshot=s}
+            if not playerRoot[r.candidate.kind] then ownerContext.city=ownerCity;ownerContext.plot=ownerPlot end
+        end
+        local own=Q.Evaluate(rules,def.OwnerRequirementSetId,ownerContext,r)
         local subject=Q.Evaluate(rules,def.SubjectRequirementSetId,x,r)
         if own==nil or subject==nil then issue(r,"modifier_requirement_unknown",id)
         elseif own and subject then
             if e=="EFFECT_ATTACH_MODIFIER" then
-                if a.ModifierId then modifier(r,rules,s,a.ModifierId,id,depth+1,visited,x,allowedEffects)
+                if a.ModifierId then
+                    r.attachmentPaths=r.attachmentPaths or {}
+                    r.attachmentPaths[#r.attachmentPaths+1]={parent=id,child=a.ModifierId,depth=depth+1,
+                        targetCityID=x.city and x.city.id,direction=r._replacementBaseline and -1 or 1}
+                    modifier(r,rules,s,a.ModifierId,id,depth+1,visited,x,allowedEffects)
                 else issue(r,"attached_modifier_missing",id) end
             elseif e=="EFFECT_ADJUST_DISTRICT_TOURISM_CHANGE"
                 and dynamic.CollectionType~="COLLECTION_CITY_DISTRICTS"
                 and dynamic.CollectionType~="COLLECTION_PLAYER_DISTRICTS" then
                 issue(r,"district_tourism_collection_unsupported",id,dynamic.CollectionType)
-            elseif allowedEffects and not allowedEffects[e] then issue(r,"preview_modifier_effect_deferred",id,e)
+            elseif allowedEffects and not allowedEffects[e]
+                and not (inheritedContext and inheritedContext.completedWonderPlot
+                    and e=="EFFECT_ADJUST_PLOT_YIELD" and dynamic.CollectionType=="COLLECTION_CITY_PLOT_YIELDS") then
+                issue(r,"preview_modifier_effect_deferred",id,e)
             elseif effect[e] then effect[e](r,rules,s,a,x,id)
             else issue(r,"unsupported_effect",id,e) end
         end
@@ -1259,9 +1313,16 @@ local function modifier(r,rules,s,id,origin,depth,visited,inheritedContext,allow
     visited[id]=nil
 end
 local function linkedModifiers(r,rules,s,link,field,key,allowedEffects)
-    for _,row in ipairs(C.Rows(rules,link,field,key)) do
+    local rows=C.Rows(rules,link,field,key)
+    local counts={}
+    for _,row in ipairs(rows) do
         local id=row.ModifierId or row.ModifierID
-        if id then modifier(r,rules,s,id,link..":"..key,0,{},nil,allowedEffects) end
+        if id then counts[id]=(counts[id] or 0)+1 end
+    end
+    for _,row in ipairs(rows) do
+        local id=row.ModifierId or row.ModifierID
+        if id and counts[id]==1 then modifier(r,rules,s,id,link..":"..key,0,{},nil,allowedEffects)
+        else issue(r,"modifier_link_missing_or_duplicated",link,id) end
     end
 end
 local function governorPromotionReady(r,rules,c,row)
@@ -1546,6 +1607,11 @@ local function building(r,rules,s,c,row)
         if not any then preview=nil end
     end
     local powerRule=C.Row(rules,"Buildings_XP2","BuildingType",c.key)
+    local range=tonumber(row.RegionalRange)
+    local regional=row.RegionalRange~=nil and (not C.Finite(range) or range~=0)
+    if GSVPowerRules and GSVPowerRules.Project then
+        GSVPowerRules.Project(rules,s,c,row,r,add)
+    elseif regional then issue(r,"regional_handler_unavailable",source) end
     local requiredPower=powerRule and tonumber(powerRule.RequiredPower)
     local poweredRows=C.Rows(rules,"Building_YieldChangesBonusWithPower","BuildingType",c.key)
     local powerSensitive=(powerRule and powerRule.RequiredPower~=nil
@@ -1563,7 +1629,11 @@ local function building(r,rules,s,c,row)
         end
         preview=nil
     end
-    if preview then
+    if regional then
+        -- Regional base amounts, including the home city, are counted exactly
+        -- once by Project. The generic preview has no recipient information.
+        issue(r,"regional_dynamic_modifiers_unverified",source)
+    elseif preview then
         for _,key in ipairs(C.YIELDS) do
             if C.Finite(preview[key]) then add(r,"recurring",key,preview[key],source..":potential",city.id)
             else issue(r,"building_yield_channel_missing",source,key) end
@@ -1586,12 +1656,14 @@ local function building(r,rules,s,c,row)
         end
         issue(r,"building_dynamic_yields_unresolved",source)
     end
-    staticRow(r,rules,"Buildings","BuildingType",c.key,city.id)
+    if GSVSpecialistRules and GSVSpecialistRules.BuildingImpact then
+        GSVSpecialistRules.BuildingImpact(rules,s,c,row,r,add,not regional and preview~=nil)
+    end
+    staticRow(r,rules,"Buildings","BuildingType",c.key,city.id,regional)
     points(r,rules,"Building_GreatPersonPoints","BuildingType",c.key,city.id)
     if row.RegionalRange~=nil then
-        local range=tonumber(row.RegionalRange)
-        if not C.Finite(range) or range<0 then issue(r,"regional_range_rule_invalid",source)
-        elseif range>0 then issue(r,"regional_coverage_unresolved",source) end
+        if not C.Finite(range) or range<0 or math.floor(range)~=range then issue(r,"regional_range_rule_invalid",source)
+        elseif range>0 and not r.regional then issue(r,"regional_coverage_unresolved",source) end
     end
     if row.CitizenSlots~=nil then
         local slots=tonumber(row.CitizenSlots)
@@ -1805,10 +1877,15 @@ local function population(r,s,c)
             or type(preview.ruleGreatPersonPoints)~="table" then
             issue(r,"specialist_rule_yields_unknown",c.key,c.plotID);return
         end
-        -- A specialist's yield is a district/building rule result, not the
-        -- district plot's ordinary GetYield reading.
+        local observed=preview.observedWorkerYields
+        local targetYields=observed or preview.ruleYields
+        if observed then
+            r.specialist={status="observed_staffed_slot_prediction",cityID=c.cityID,plotID=c.plotID,
+                workers=params.occupiedSpecialists,perWorker=C.Copy(observed),
+                differenceFromBase=C.Difference(observed,preview.ruleYields)}
+        end
         if not from then
-            for key,n in pairs(preview.ruleYields) do
+            for key,n in pairs(targetYields) do
                 if six[key] and C.Finite(n) then
                     add(r,"metrics",key.."_SPECIALIST_ASSIGNMENT_POTENTIAL",n,"specialist_rule_preview",c.cityID,c.plotID)
                 else issue(r,"specialist_rule_yield_invalid",c.key,key) end
@@ -1827,9 +1904,9 @@ local function population(r,s,c)
             if not six[key] or not C.Finite(n) then issue(r,"specialist_rule_yield_invalid",c.key,key) end
         end
         for _,key in ipairs(C.YIELDS) do
-            local target=preview.ruleYields[key] or 0
+            local target=targetYields[key] or 0
             if old[key]~=nil and C.Finite(target) then
-                add(r,"recurring",key,target,"specialist_rule_preview",c.cityID,c.plotID)
+                add(r,"recurring",key,target,observed and "specialist_staffed_slot" or "specialist_rule_preview",c.cityID,c.plotID)
                 add(r,"recurring",key,-old[key],"citizen_reassignment:origin",c.cityID,from.id)
             else issue(r,"specialist_reassignment_channel_unknown",c.key,key) end
         end
@@ -2155,11 +2232,103 @@ local function tradeRoute(r,rules,s,c)
         else issue(r,"route_replacement_branch_yields_unknown",c.key) end
     end
 end
+-- A minor's ALL_PLAYERS attachment is evaluated for one met recipient only.
+-- The peace test concerns this minor, independently of all other wars.
+local function envoyAttachment(rules,id)
+    local function single(t,f,v)
+        local rows=C.Rows(rules,t,f,v)
+        if #rows==1 then return rows[1] end
+    end
+    local function read(mid)
+        local def=single("Modifiers","ModifierId",mid)
+        if not def or def.OwnerRequirementSetId or def.OwnerStackLimit or def.SubjectStackLimit then return end
+        for _,k in ipairs({"RunOnce","NewOnly","Permanent","Repeatable"}) do
+            if not exactRuleFlag(def[k],false) then return end
+        end
+        local dyn=single("DynamicModifiers","ModifierType",def.ModifierType)
+        if not dyn then return end
+        local args={}
+        for _,a in ipairs(C.Rows(rules,"ModifierArguments","ModifierId",mid)) do
+            if type(a.Name)~="string" or args[a.Name]~=nil or a.Value==nil or a.Type~="ARGTYPE_IDENTITY"
+                or a.Extra~=nil or a.SecondExtra~=nil then return end
+            args[a.Name]=a.Value
+        end
+        return def,dyn,args
+    end
+    local parent,dyn,a=read(id)
+    if not parent or parent.ModifierType~="MODIFIER_ALL_PLAYERS_ATTACH_MODIFIER"
+        or dyn.CollectionType~="COLLECTION_ALL_PLAYERS" or dyn.EffectType~="EFFECT_ATTACH_MODIFIER"
+        or not exactArgs(a,{ModifierId=true}) or type(a.ModifierId)~="string" then return end
+    local setID=parent.SubjectRequirementSetId
+    local set=setID and single("RequirementSets","RequirementSetId",setID)
+    if not set or set.RequirementSetType~="REQUIREMENTSET_TEST_ALL" then return end
+    local links=C.Rows(rules,"RequirementSetRequirements","RequirementSetId",setID)
+    local tier,peace
+    if #links~=2 then return end
+    for _,link in ipairs(links) do
+        local req=single("Requirements","RequirementId",link.RequirementId)
+        if not req then return end
+        for _,k in ipairs({"Triggered","Reverse","Persistent","Inverse"}) do
+            if not exactRuleFlag(req[k],false) then return end
+        end
+        local args=C.Rows(rules,"RequirementArguments","RequirementId",link.RequirementId)
+        if req.RequirementType=="REQUIREMENT_PLAYER_IS_AT_PEACE" and #args==0 then peace=true
+        elseif req.RequirementType=="REQUIREMENT_PLAYER_HAS_GIVEN_INFLUENCE_TOKENS" and #args==1
+            and exactIdentityArgument(args,"MinimumTokens",args[1].Value) then tier=tonumber(args[1].Value)
+        else return end
+    end
+    if not peace or not integer(tier) or tier<1 then return end
+    local child,d,b=read(a.ModifierId)
+    if not child or child.SubjectRequirementSetId or not six[b.YieldType]
+        or not C.Finite(tonumber(b.Amount)) or tonumber(b.Amount)<=0 then return end
+    if child.ModifierType=="MODIFIER_PLAYER_CAPITAL_CITY_ADJUST_CITY_YIELD_CHANGE"
+        and d.CollectionType=="COLLECTION_PLAYER_CAPITAL_CITY" and d.EffectType=="EFFECT_ADJUST_CITY_YIELD_CHANGE"
+        and exactArgs(b,{YieldType=true,Amount=true}) then return tier,a.ModifierId end
+    if child.ModifierType=="MODIFIER_PLAYER_CITIES_ADJUST_BUILDING_YIELD_CHANGE"
+        and d.CollectionType=="COLLECTION_PLAYER_CITIES" and d.EffectType=="EFFECT_ADJUST_BUILDING_YIELD_CHANGE"
+        and exactArgs(b,{YieldType=true,Amount=true,BuildingType=true,CityStatesOnly=true})
+        and tonumber(b.CityStatesOnly)==1 and type(b.BuildingType)=="string"
+        and single("Buildings","BuildingType",b.BuildingType) then return tier,a.ModifierId end
+end
+local function envoyBenefits(r,rules,s,c,prior)
+    local state=c.baseline
+    if not s.metadata or s.metadata.visibilityScope~="player" or not s.capabilities
+        or s.capabilities.ownCitiesComplete~=true or state.atPeace~=true or r.legality.status~="legal" then
+        issue(r,"envoy_recipient_or_peace_unverified",c.key);return
+    end
+    for _,city in pairs(s.cities or {}) do
+        if city.owner~=s.playerID then issue(r,"envoy_scope_unknown",c.key);return end
+    end
+    local leader=state.leaderType
+    local rows=C.Rows(rules,"Leaders","LeaderType",leader)
+    if type(leader)~="string" or #rows~=1 or not rows[1].InheritFrom then
+        issue(r,"envoy_leader_type_unknown",c.key);return
+    end
+    local traits=C.Rows(rules,"LeaderTraits","LeaderType",rows[1].InheritFrom)
+    if #traits~=1 or type(traits[1].TraitType)~="string" then issue(r,"envoy_class_unknown",c.key);return end
+    local trait=traits[1].TraitType
+    local pending,seen={},{}
+    for _,link in ipairs(C.Rows(rules,"TraitModifiers","TraitType",trait)) do
+        local tier,child=envoyAttachment(rules,link.ModifierId)
+        if tier==prior+1 then
+            if seen[child] then issue(r,"envoy_attachment_duplicate",child);return end
+            seen[child]=true
+            pending[#pending+1]={parent=link.ModifierId,child=child,depth=1,trait=trait,
+                minimumTokens=tier,recipientPlayerID=s.playerID,direction=1}
+        end
+    end
+    for _,path in ipairs(pending) do
+        r.attachmentPaths=r.attachmentPaths or {}
+        r.attachmentPaths[#r.attachmentPaths+1]=path
+        modifier(r,rules,s,path.child,path.parent,1,{[path.parent]=true},{snapshot=s,tokens=prior+1})
+    end
+end
 local function envoy(r,rules,s,c)
     local prior=c.baseline and c.baseline.tokens
     if not integer(prior) then issue(r,"envoy_visible_count_unknown",c.key);return end
     if not r.costs or r.costs.ENVOY~=1 then issue(r,"envoy_spend_unknown",c.key);return end
     local afterMinimum=prior+1
+    envoyBenefits(r,rules,s,c,prior)
     add(r,"metrics","ENVOYS_AT_CITY_STATE_MINIMUM",1,"envoy:"..c.key)
     local thresholds={}
     for _,requirement in ipairs(rules.Requirements or {}) do
@@ -2303,6 +2472,59 @@ local function settlementWater(r,rules,s,p)
         {plotID=p.id,waterClass=kind,baseHousing=amounts[kind],
          bonusVsDry=amounts[kind]-amounts.NO_WATER,totalHousingStatus="unknown"},
         "settlement_housing_modifiers_unverified")
+end
+-- @supports-table Terrain_YieldChanges
+-- Unowned sites expose terrain, feature and visible resources only. Do not
+-- read a hidden resource or treat the new centre as an already worked tile.
+local function centerProjection(rules,s,p,c)
+    if not p or p.id~=c.plotID or p.visible~=true or not s.metadata or s.metadata.visibilityScope~="player"
+        or (p.owner~=-1 and p.owner~=s.playerID) or p.water~=false or p.mountain~=false
+        or p.isImpassable~=false or p.district~=false or p.improvement~=false
+        or type(p.terrain)~="string" or p.feature==nil then return end
+    local terrain=C.Rows(rules,"Terrains","TerrainType",p.terrain)
+    if #terrain~=1 or not exactRuleFlag(terrain[1].Water,false)
+        or not exactRuleFlag(terrain[1].Impassable,false) then return end
+    local before,removed,after={}, {}, {}
+    local function read(t,f,v,remove)
+        if not rules[t] or #rules[t]==0 then return false end
+        local seen={}
+        for _,row in ipairs(C.Rows(rules,t,f,v)) do
+            local k,n=row.YieldType,row.YieldChange
+            if not six[k] or seen[k] or not C.Finite(n) then return false end
+            seen[k]=true
+            C.Add(before,k,n)
+            C.Add(remove and removed or after,k,n)
+        end
+        return true
+    end
+    if not read("Terrain_YieldChanges","TerrainType",p.terrain,false) then return end
+    local remove=false
+    if p.feature~=false then
+        local feature=C.Rows(rules,"Features","FeatureType",p.feature)
+        if #feature~=1 or not exactRuleFlag(feature[1].Settlement,true)
+            or not exactRuleFlag(feature[1].NaturalWonder,false) then return end
+        remove=exactRuleFlag(feature[1].Removable,true)
+        if not remove and not exactRuleFlag(feature[1].Removable,false) then return end
+        if not read("Feature_YieldChanges","FeatureType",p.feature,remove) then return end
+    end
+    if p.resource then
+        if #C.Rows(rules,"Resources","ResourceType",p.resource)~=1
+            or not read("Resource_YieldChanges","ResourceType",p.resource,false) then return end
+    end
+    local floors={}
+    for _,key in ipairs({"YIELD_FOOD","YIELD_PRODUCTION"}) do
+        local rows=C.Rows(rules,"GlobalParameters","Name",key.."_CITY_TERRAIN_REPLACE")
+        local n=#rows==1 and tonumber(rows[1].Value)
+        if not integer(n) then return end
+        floors[key]=n
+        after[key]=math.max(after[key] or 0,n)
+    end
+    for _,key in ipairs(C.YIELDS) do
+        before[key]=before[key] or 0;after[key]=after[key] or 0
+    end
+    return {plotID=c.plotID,status="visible_base_prediction",floors=floors,baseBefore=before,
+        removedFeatureYields=removed,featureCleared=remove,baseAfter=after,
+        terrainChange=C.Difference(after,before),scope="center_tile_only_no_population_or_palace"}
 end
 function E.Evaluate(rules,s,c,options)
     options=options or {}
@@ -2518,7 +2740,9 @@ function E.Evaluate(rules,s,c,options)
                 add(r,"metrics",key.."_PRE_SETTLEMENT_PLOT_YIELD",p.yields[key],"settlement_plot",nil,p.id)
             else issue(r,"settlement_yield_unknown",c.key,key) end end
         else issue(r,"settlement_plot_unavailable",c.key) end
-        issue(r,"settlement_city_center_yield_transform_unknown",c.key)
+        if r.legality.status~="illegal" then r.cityCenter=centerProjection(rules,s,p,c) end
+        if r.cityCenter then issue(r,"settlement_center_dynamic_yields_unknown",c.key)
+        else issue(r,"settlement_city_center_yield_transform_unknown",c.key) end
         if r.legality.status=="legal" then r.timing.completionTurns=0 end
         if not c.parameters or not integer(c.parameters.unitID) then issue(r,"settler_unit_consumption_unpriced",c.key) end
         issue(r,"settlement_city_projection_unresolved",c.key)

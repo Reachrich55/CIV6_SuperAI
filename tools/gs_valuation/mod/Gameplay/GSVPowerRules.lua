@@ -105,6 +105,253 @@ function P.ValidateCandidate(rules,snapshot,candidate)
         reason="power_supply_fuel_and_settlement_unverified"}
 end
 
+local function whole(n) return nonnegative(n) and math.floor(n)==n end
+local function family(rules,key)
+    local matches=C.Rows(rules,"BuildingReplaces","CivUniqueBuildingType",key)
+    if #matches==0 then return key end
+    if #matches==1 then return matches[1].ReplacesBuildingType end
+end
+local function districtFor(rules,city,building,location)
+    if city.districtsComplete~=true then return end
+    local found
+    for _,d in ipairs(city.districtInstances or {}) do
+        local replaced=C.Row(rules,"DistrictReplaces","CivUniqueDistrictType",d.key)
+        local matches=d.key==building.PrereqDistrict or replaced and replaced.ReplacesDistrictType==building.PrereqDistrict
+        if matches and (not location or d.plotID==location) then
+            if found or not whole(d.plotID) or d.complete~=true or d.pillaged~=false
+                or not whole(d.extraRegionalRange) or not d.cityDistances then return end
+            found=d
+        end
+    end
+    return found
+end
+local function regionalSource(rules,city,building,location,wonder)
+    local district=wonder or districtFor(rules,city,building,location)
+    if not district or not whole(building.RegionalRange) or building.RegionalRange==0
+        or not whole(building.Entertainment) then return end
+    local base={}
+    if building.Entertainment>0 then
+        if not whole(district.extraRegionalEntertainment) then return end
+        base.AMENITIES=building.Entertainment+district.extraRegionalEntertainment
+    end
+    for _,row in ipairs(C.Rows(rules,"Building_YieldChanges","BuildingType",building.BuildingType)) do
+        if not six[row.YieldType] or not nonnegative(row.YieldChange) or base[row.YieldType] then return end
+        base[row.YieldType]=row.YieldChange
+    end
+    return {cityID=city.id,plotID=district.plotID,building=building.BuildingType,base=base,
+        radius=building.RegionalRange+district.extraRegionalRange,distances=district.cityDistances}
+end
+local function stacking(city)
+    local governor=city.governor
+    if governor==false then return false end
+    if type(governor)~="table" then return end
+    if governor.established==false then return false end
+    if governor.established~=true then return end
+    local held=(governor.promotions or {}).GOVERNOR_PROMOTION_RESOURCE_MANAGER_VERTICAL_INTEGRATION
+    if type(held)=="boolean" then return held end
+end
+local function oldSources(rules,s,group)
+    local sources={}
+    local converters={}
+    for _,xp in ipairs(rules.Buildings_XP2 or {}) do
+        if xp.BuildingType and xp.ResourceTypeConvertedToPower then converters[xp.BuildingType]=true end
+    end
+    for _,building in ipairs(rules.Buildings or {}) do
+        local otherPlant=converters[group] and converters[building.BuildingType] and building.BuildingType~=group
+        if family(rules,building.BuildingType)==group or otherPlant then
+            local key=building.BuildingType
+            for _,city in pairs(s.cities) do
+                local held=(city.buildings or {})[key]
+                if city.buildingsComplete~=true or type(held)~="boolean" then return end
+                if held then
+                    local pillaged=(city.buildingPillaged or {})[key]
+                    if type(pillaged)~="boolean" then return end
+                    if not pillaged then
+                        local location=(city.buildingLocations or {})[key]
+                        local source=whole(location) and regionalSource(rules,city,building,location)
+                        if not source then return end
+                        source.otherPlant=otherPlant
+                        sources[#sources+1]=source
+                    end
+                end
+            end
+        end
+    end
+    return sources
+end
+local function deficit(city,extra)
+    if not whole(city.powerRequired) or not whole(city.powerFree) or not whole(city.powerTemporary)
+        or city.poweredByActiveProject~=false then return end
+    return math.max(0,city.powerRequired+extra-city.powerFree-city.powerTemporary)
+end
+local function supply(rules,s,city,key,result)
+    local rows=C.Rows(rules,"Buildings_XP2","BuildingType",key)
+    if #rows==0 then return end
+    if #rows~=1 then C.Issue(result,"power_building_definition_ambiguous",key);return end
+    local xp=rows[1]
+    if not whole(xp.RequiredPower) then C.Issue(result,"power_demand_unknown",key);return end
+    local fuel=xp.ResourceTypeConvertedToPower
+    if xp.RequiredPower==0 and not fuel then return end
+    local power={status="conditional_scenario",cityID=city.id,additionalDemand=xp.RequiredPower,
+        currentDeficit=deficit(city,0),projectedDeficit=deficit(city,xp.RequiredPower),
+        supplyAssumption="unchanged_free_and_temporary_power",poweredBonuses={}}
+    result.powerProjection=power
+    if whole(city.powerRequired) then power.currentDemand=city.powerRequired end
+    if whole(city.powerFree) then power.freeSupply=city.powerFree end
+    if whole(city.powerTemporary) then power.temporarySupply=city.powerTemporary end
+    C.Issue(result,"power_dispatch_unverified",key)
+    if power.projectedDeficit~=nil then
+        power.additionalDeficit=power.projectedDeficit-power.currentDeficit
+        power.coveredByStaticSupply=power.projectedDeficit==0
+    else C.Issue(result,"power_baseline_or_project_unknown",key) end
+    if whole(xp.EntertainmentBonusWithPower) and xp.EntertainmentBonusWithPower>0 then
+        power.poweredBonuses.AMENITIES=xp.EntertainmentBonusWithPower
+    end
+    local seen={}
+    for _,row in ipairs(C.Rows(rules,"Building_YieldChangesBonusWithPower","BuildingType",key)) do
+        if not exact(row,bonusKeys) or not six[row.YieldType] or not C.Finite(row.YieldChange)
+            or seen[row.YieldType] then
+            power.poweredBonuses=nil;C.Issue(result,"powered_bonus_row_invalid",key);return
+        end
+        seen[row.YieldType]=true
+        power.poweredBonuses[row.YieldType]=row.YieldChange
+    end
+    if not fuel then
+        -- A conditional power bonus is not another component of the base
+        -- vector. For overlaps the old plant's dispatch is unavailable.
+        if result.regional then
+            for _,recipient in ipairs(result.regional.recipients) do
+                if recipient.baseDelta and recipient.overlaps==0 then
+                    recipient.extraIfSourcePowered=C.Copy(power.poweredBonuses)
+                elseif next(power.poweredBonuses) then
+                    recipient.powerBonusStatus="previous_source_or_stacking_unknown"
+                end
+            end
+        end
+        if power.additionalDeficit and power.additionalDeficit>0 then
+            -- Alternative single-fuel scenarios. Never sum across fuels or
+            -- assume that a plant is in range or has priority in dispatch.
+            power.fuelAlternatives={}
+            local seenFuel={}
+            for _,converter in ipairs(rules.Buildings_XP2 or {}) do
+                local resource=converter.ResourceTypeConvertedToPower
+                if resourceID(resource) and not seenFuel[resource] then
+                    seenFuel[resource]=true
+                    local rates=C.Rows(rules,"Resource_Consumption","ResourceType",resource)
+                    local rate=#rates==1 and rates[1].PowerProvided
+                    local stock=((s.player or {}).resources or {})[resource]
+                    if whole(rate) and rate>0 and consumption(rates[1]) and nonnegative(stock) then
+                        local before=math.ceil(power.currentDeficit/rate)
+                        local after=math.ceil(power.projectedDeficit/rate)
+                        power.fuelAlternatives[resource]={powerPerUnit=rate,beforeUnits=before,afterUnits=after,
+                            additionalUnits=after-before,visibleStock=stock,stockCoversAfter=stock>=after,
+                            assumption="isolated_city_single_fuel_if_connected"}
+                    end
+                end
+            end
+            if not next(power.fuelAlternatives) then power.fuelAlternatives=nil end
+        end
+        return
+    end
+    local conversion=C.Rows(rules,"Resource_Consumption","ResourceType",fuel)
+    if #conversion~=1 or not consumption(conversion[1]) or not whole(conversion[1].PowerProvided)
+        or conversion[1].PowerProvided==0 or not result.regional or result.regional.rangeIncomplete then
+        C.Issue(result,"fuel_conversion_or_range_unknown",key);return
+    end
+    local rate=conversion[1].PowerProvided
+    local total,separate=0,0
+    for _,target in ipairs(result.regional.recipients) do
+        local gap=deficit(s.cities[target.cityID],0)
+        if not gap then C.Issue(result,"regional_power_demand_unknown",key,target.cityID);return end
+        target.uncoveredPower=gap
+        total=total+gap;separate=separate+math.ceil(gap/rate)
+    end
+    local player=s.player or {}
+    local stock=(player.resources or {})[fuel]
+    local demand=(player.powerResourceDemandPerTurn or {})[fuel]
+    local pooled=math.ceil(total/rate)
+    power.fuel={resource=fuel,powerPerUnit=rate,uncoveredPower=total,
+        pooledUnits=pooled,separateCityUnits=separate,assumption="single_supplier_no_redispatch"}
+    if nonnegative(stock) then
+        power.fuel.visibleStock=stock
+        power.fuel.stockSufficientForPooledTurn=stock>=pooled
+    end
+    if nonnegative(demand) then power.fuel.observedEmpireDemand=demand end
+end
+-- Base-only marginal comparison. A converter scenario never debits resources.
+function P.Project(rules,s,c,building,r,add)
+    local city=s.cities and s.cities[c.cityID]
+    if not city or city.owner~=s.playerID or not s.metadata or s.metadata.visibilityScope~="player"
+        or (c.parameters or {}).repair or r.legality.status=="illegal" then return end
+    local function regional()
+        if not whole(building.RegionalRange) or building.RegionalRange==0 then return end
+        if not s.capabilities or not s.capabilities.ownCitiesComplete
+            or not rules.Building_YieldChanges or not rules.BuildingReplaces or not rules.DistrictReplaces then return end
+        for id,target in pairs(s.cities) do
+            if target.id~=id or target.owner~=s.playerID then return end
+        end
+        local wonder
+        if not building.PrereqDistrict then
+            local p=s.plots and s.plots[c.plotID]
+            if c.kind~="Wonder" or not C.Flag(building.IsWonder) or not p or p.visible~=true
+                or p.owner~=s.playerID or p.cityID~=c.cityID or not (c.preview or {}).cityDistances then return end
+            wonder={plotID=c.plotID,cityDistances=c.preview.cityDistances,extraRegionalRange=0,
+                extraRegionalEntertainment=0}
+        end
+        local group=family(rules,c.key)
+        local new=regionalSource(rules,city,building,nil,wonder)
+        if not group or not new or (city.buildings or {})[c.key]~=false then return end
+        local old=oldSources(rules,s,group)
+        local info={status="base_components_only",plotID=new.plotID,range=new.radius,
+            family=group,recipients={},baselineComplete=old~=nil}
+        r.regional=info
+        if not old then C.Issue(r,"regional_baseline_unknown",c.key) end
+        for _,id in ipairs(C.Keys(s.cities)) do
+            local target=s.cities[id]
+            local distance=new.distances[tostring(id)]
+            if not whole(distance) then
+                info.rangeIncomplete=true;C.Issue(r,"regional_distance_unknown",c.key,id)
+            elseif distance<=new.radius then
+                local row={cityID=id,distance=distance,baseDelta={},overlaps=0}
+                info.recipients[#info.recipients+1]=row
+                local previous,known={},old~=nil
+                for _,other in ipairs(old or {}) do
+                    local d=other.distances[tostring(id)]
+                    if not whole(d) then known=false
+                    elseif d<=other.radius then
+                        row.overlaps=row.overlaps+1
+                        if other.otherPlant then
+                            known=false
+                            row.mixedPlantOverlap=true
+                            C.Issue(r,"mixed_plant_interaction_unknown",c.key,id)
+                        end
+                        for k,v in pairs(other.base) do previous[k]=math.max(previous[k] or 0,v) end
+                    end
+                end
+                if not known then row.baseDelta=nil;C.Issue(r,"regional_overlap_unknown",c.key,id)
+                else
+                    for _,k in ipairs(C.Keys(new.base)) do
+                        local value,prior=new.base[k],previous[k] or 0
+                        local stack=false
+                        if k=="YIELD_PRODUCTION" and prior>0 then stack=stacking(target);row.verticalIntegration=stack end
+                        if stack==nil then
+                            row.stackingStatus="unknown"
+                            C.Issue(r,"regional_stacking_unknown",c.key,id)
+                        else
+                            local net=stack and value or math.max(0,value-prior)
+                            row.baseDelta[k]=net
+                            add(r,k=="AMENITIES" and "metrics" or "recurring",k,net,
+                                "regional_base:"..c.key,id,new.plotID)
+                        end
+                    end
+                end
+            end
+        end
+    end
+    regional()
+    supply(rules,s,city,c.key,r)
+end
+
 -- The existing evaluator can reach this base table in its fallback branch.
 -- Remove that unverified conditional component before forecasting. An engine
 -- aggregate preview cannot be decomposed, so it remains partial instead.

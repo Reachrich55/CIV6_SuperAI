@@ -110,7 +110,7 @@ local function quote(s)
     end)..'"'
 end
 local arrayFields={issues=true,breakdown=true,yearly=true,assumptions=true,unlocks=true,
-    rulePotentials=true,
+    rulePotentials=true,recipients=true,attachmentPaths=true,metMinors=true,
     items=true,results=true,policySlots=true,neighbors=true,districtInstances=true,
     activeModifiersObserved=true,modifiers=true}
 local mapFields={cities=true,plots=true,byCity=true,byPlot=true,knownTechs=true,knownCivics=true,techBoosts=true,

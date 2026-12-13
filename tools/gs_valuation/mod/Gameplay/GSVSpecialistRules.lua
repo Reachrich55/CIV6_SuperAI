@@ -5,6 +5,52 @@
 -- @supports-table District_CitizenGreatPersonPoints
 GSVSpecialistRules={}
 local S,C=GSVSpecialistRules,GSVCore
+-- When a building changes output per existing worker, apply only to the
+-- staffed district. Vacant slots and future reassignments contribute nothing.
+function S.BuildingImpact(rules,s,c,building,r,add,previewOverlap)
+    local rows=C.Rows(rules,"Building_CitizenYieldChanges","BuildingType",c.key)
+    if #rows==0 then return end
+    local function unknown(code) C.Issue(r,code,c.key) end
+    local city=s.cities[c.cityID]
+    if not s.metadata or s.metadata.visibilityScope~="player" or city.owner~=s.playerID
+        or city.districtsComplete~=true or (city.buildings or {})[c.key]~=false
+        or not building.PrereqDistrict or not rules.DistrictReplaces then
+        unknown("specialist_building_context_unknown");return
+    end
+    local target
+    for _,d in ipairs(city.districtInstances or {}) do
+        local replace=C.Row(rules,"DistrictReplaces","CivUniqueDistrictType",d.key)
+        if d.key==building.PrereqDistrict or replace and replace.ReplacesDistrictType==building.PrereqDistrict then
+            if target then unknown("specialist_building_target_ambiguous");return end
+            target=d
+        end
+    end
+    local p=target and s.plots and s.plots[target.plotID]
+    local count=target and target.specialistWorkers
+    if not p or not p.visible or p.owner~=s.playerID or p.cityID~=city.id or p.district~=target.key
+        or target.complete~=true or target.pillaged~=false or not C.Finite(count) or count<0
+        or count~=math.floor(count) or p.worked~=count then
+        unknown("specialist_building_workers_unknown");return
+    end
+    local allowed,perWorker,total={},{},{}
+    for _,k in ipairs(C.YIELDS) do allowed[k]=true end
+    for _,row in ipairs(rows) do
+        local k=row.YieldType
+        if not allowed[k] or perWorker[k] or not C.Finite(row.YieldChange) then
+            unknown("specialist_building_rule_ambiguous");return
+        end
+        perWorker[k]=row.YieldChange
+        total[k]=count*row.YieldChange
+    end
+    r.specialist={status=previewOverlap and "building_preview_overlap" or "current_staff_prediction",
+        workers=count,perWorkerChange=perWorker,staffedChange=total,cityID=city.id,plotID=p.id}
+    if count==0 then return end
+    if previewOverlap then unknown("specialist_building_preview_overlap");return end
+    for _,key in ipairs(C.Keys(total)) do
+        add(r,"recurring",key,total[key],"Building_CitizenYieldChanges:"..c.key,city.id,p.id)
+    end
+    unknown("specialist_building_assignment_at_completion_unverified")
+end
 
 local function rowAmounts(rows,field,amount,pattern,source,totals,components)
     for _,row in ipairs(rows) do
@@ -97,6 +143,27 @@ function S.ValidateCandidate(rules,snapshot,candidate)
     if not sameMap(preview.ruleYields,yields)
         or not sameMap(preview.ruleGreatPersonPoints,points) then
         return unknown("specialist_rule_preview_mismatch")
+    end
+    -- Official PlotToolTip multiplies GetYield by district worker count.
+    -- A staffed slot therefore supplies a per-worker observation, not the
+    -- district adjacency or the total across all workers.
+    preview.observedWorkerYields=nil
+    local plot=snapshot.plots and snapshot.plots[candidate.plotID]
+    local workers=district.specialistWorkers
+    if plot and plot.visible==true and plot.owner==snapshot.playerID and plot.cityID==city.id
+        and city.owner==snapshot.playerID and district.pillaged==false
+        and plot.district==district.key and snapshot.metadata and snapshot.metadata.visibilityScope=="player"
+        and C.Finite(workers) and workers>0 and workers==math.floor(workers) then
+        if workers~=plot.worked or workers~=candidate.parameters.occupiedSpecialists then
+            return unknown("specialist_worker_count_mismatch")
+        end
+        local observed={}
+        for _,key in ipairs(C.YIELDS) do
+            local n=plot.yields and plot.yields[key]
+            if not C.Finite(n) then return unknown("specialist_worker_yield_incomplete") end
+            observed[key]=n
+        end
+        preview.observedWorkerYields=observed
     end
     for _,component in ipairs(components) do
         component.cityID=candidate.cityID
