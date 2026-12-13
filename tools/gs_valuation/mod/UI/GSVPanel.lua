@@ -116,6 +116,32 @@ function panel.FormatResult(value)
     put(lines,"合法性="..scalar(value.legality and value.legality.status)
         .." 覆盖="..scalar(coverage.status).." 验证="..scalar(coverage.validation))
     put(lines,"提示：partial 结果未列出的收益为 unknown；所有模型增量仍需游戏结算对拍。")
+    local forecast=value.forecast or {}
+    for _,rule in ipairs(value.rulePotentials or {}) do
+        if rule.kind=="settlement_water_housing" then
+            local water={RIVER_LAKE="淡水",COAST="沿海",NO_WATER="无水"}
+            put(lines,"水源基础住房预测  "..scalar(water[rule.waterClass]).." "..scalar(rule.baseHousing)
+                .."  相对无水地块增加 "..scalar(rule.bonusVsDry).."  建城总住房未知")
+        end
+    end
+    local function eta(n)
+        if n==-1 then return "停止增长" end
+        if GSVCore.Finite(n) then return scalar(n).." 回合后" end
+        return "未知"
+    end
+    for _,row in ipairs(forecast.population or {}) do
+        if row.growthSource or row.growthReason then
+            put(lines,"城市 "..scalar(row.cityID).." 首次增口预测  基线 "..eta(row.baselineFirstGrowthTurn)
+                .." → 候选 "..eta(row.candidateFirstGrowthTurn))
+            if row.baselineFoodPerTurn and row.candidateFoodPerTurn then
+                put(lines,"  每回合食物积累 "..scalar(row.baselineFoodPerTurn).." → "..scalar(row.candidateFoodPerTurn))
+            end
+            if row.nonFoodYieldPercentagePoints then
+                put(lines,"  非食物产出修正变化 "..scalar(row.nonFoodYieldPercentagePoints).." 个百分点")
+            end
+            put(lines,"  "..scalar(row.growthReason or row.growthSource).." / "..scalar(row.status))
+        end
+    end
     tree(lines,"合法性详情",value.legality,0)
     tree(lines,"候选参数",c.parameters,0)
     tree(lines,"候选预览",c.preview,0)
@@ -128,12 +154,13 @@ function panel.FormatResult(value)
     tree(lines,"地块归属",delta.byPlot,0)
     tree(lines,"各币种成本",value.costs,0)
     tree(lines,"维护和完成时间",value.timing,0)
-    tree(lines,"有限期预测与回本",value.forecast,0)
+    tree(lines,"回本",forecast.payback,0)
     tree(lines,"分项来源",value.breakdown,0)
     tree(lines,"未结算规则潜力",value.rulePotentials,0)
     tree(lines,"潜在解锁",value.unlocks,0)
     tree(lines,"预测假设",value.assumptions,0)
     tree(lines,"缺失与不支持原因",value.issues,0)
+    tree(lines,"有限期预测与回本",value.forecast,0)
     if lines.truncated then lines[#lines]="显示行数达到上限；请缩小候选范围并参阅规则覆盖报告。" end
     return lines
 end

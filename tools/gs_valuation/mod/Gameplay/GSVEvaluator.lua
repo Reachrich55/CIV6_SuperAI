@@ -348,6 +348,64 @@ end
 effect.EFFECT_ADJUST_BUILDING_PRODUCTION=function(r,_,_,a,x,source)
     productionModifier(r,a,x,source,"EFFECT_ADJUST_BUILDING_PRODUCTION")
 end
+local economicUnitRoles={
+    UNIT_SETTLER={formation="FORMATION_CLASS_CIVILIAN",action="found_city"},
+    UNIT_BUILDER={formation="FORMATION_CLASS_CIVILIAN",action="build_improvement"},
+    UNIT_MILITARY_ENGINEER={formation="FORMATION_CLASS_SUPPORT",action="build_improvement"},
+}
+local function economicUnitProductionRule(rules,a,source)
+    local role=economicUnitRoles[a.UnitType]
+    local n=tonumber(a.Amount)
+    if not exactArgs(a,{Amount=true,UnitType=true}) or not role
+        or not C.Finite(n) or n<=0 then return nil end
+    local args=C.Rows(rules,"ModifierArguments","ModifierId",source)
+    local defs=C.Rows(rules,"Modifiers","ModifierId",source)
+    local def=defs[1]
+    local dynamic=def and C.Rows(rules,"DynamicModifiers","ModifierType",def.ModifierType) or {}
+    local units=C.Rows(rules,"Units","UnitType",a.UnitType)
+    local unit=units[1]
+    local seen={}
+    for _,arg in ipairs(args) do
+        if seen[arg.Name] or arg.Type~="ARGTYPE_IDENTITY"
+            or arg.Extra~=nil or arg.SecondExtra~=nil then return nil end
+        seen[arg.Name]=true
+    end
+    if #args~=2 or not seen.Amount or not seen.UnitType
+        or #defs~=1 or def.ModifierType~="MODIFIER_PLAYER_UNITS_ADJUST_UNIT_PRODUCTION"
+        or def.OwnerRequirementSetId~=nil or def.SubjectRequirementSetId~=nil
+        or def.OwnerStackLimit~=nil or def.SubjectStackLimit~=nil
+        or not (def.RunOnce==0 or def.RunOnce==false)
+        or not (def.NewOnly==0 or def.NewOnly==false)
+        or not (def.Permanent==0 or def.Permanent==false)
+        or not (def.Repeatable==0 or def.Repeatable==false)
+        or #dynamic~=1 or dynamic[1].EffectType~="EFFECT_ADJUST_UNIT_PRODUCTION"
+        or dynamic[1].CollectionType~="COLLECTION_OWNER"
+        or #units~=1 or not unit or unit.FormationClass~=role.formation
+        or tonumber(unit.Combat)~=0 or tonumber(unit.RangedCombat)~=0 then return nil end
+    local found=unit.FoundCity==1 or unit.FoundCity==true
+    local charges=tonumber(unit.BuildCharges)
+    if role.action=="found_city" and (not found or not C.Finite(charges) or charges~=0)
+        or role.action=="build_improvement" and (not (unit.FoundCity==0 or unit.FoundCity==false)
+            or not C.Finite(charges) or charges<=0 or charges~=math.floor(charges)) then
+        return nil
+    end
+    return n,role.action
+end
+-- @supports-effect EFFECT_ADJUST_UNIT_PRODUCTION
+effect.EFFECT_ADJUST_UNIT_PRODUCTION=function(r,rules,s,a,x,source)
+    local n,action=economicUnitProductionRule(rules,a,source)
+    local kind=r.candidate.kind
+    local localRule=kind=="District" or kind=="Building" or kind=="Wonder"
+    if not n or not s.metadata or s.metadata.visibilityScope~="player" or s.playerID==nil
+        or (not localRule and kind~="Policy")
+        or (localRule and (not x.city or x.city.owner~=s.playerID or x.city.id~=r.candidate.cityID)) then
+        issue(r,"economic_unit_production_rule_unknown",source);return
+    end
+    potential(r,"economic_unit_production_modifier",source,
+        {unitType=a.UnitType,unitAction=action,rawPercent=n,
+         cityID=localRule and x.city.id or nil,playerID=s.playerID},
+        "unit_production_cost_and_timing_unverified")
+end
 local function greatWorkYieldArguments(a)
     if type(a.GreatWorkObjectType)~="string"
         or not a.GreatWorkObjectType:match("^GREATWORKOBJECT_[A-Z0-9_]+$")
@@ -444,7 +502,7 @@ effect.EFFECT_ADJUST_DISTRICT_TOURISM_CHANGE=function(r,_,s,a,x,source)
 end
 local productionEffects={
     "EFFECT_ADJUST_ALL_DISTRICTS_PRODUCTION","EFFECT_ADJUST_PROJECT_PRODUCTION",
-    "EFFECT_ADJUST_ALL_PROJECTS_PRODUCTION","EFFECT_ADJUST_UNIT_PRODUCTION",
+    "EFFECT_ADJUST_ALL_PROJECTS_PRODUCTION",
     "EFFECT_ADJUST_WONDER_ERA_PRODUCTION","EFFECT_ADJUST_CITY_PRODUCTION_DISTRICT",
 }
 for _,name in ipairs(productionEffects) do
@@ -1078,6 +1136,7 @@ local function modifier(r,rules,s,id,origin,depth,visited,inheritedContext,allow
         or e=="EFFECT_ADJUST_CITY_TRADE_ROUTE_YIELD_FOR_INTERNATIONAL"
         or e=="EFFECT_ADJUST_DISTRICT_PRODUCTION"
         or e=="EFFECT_ADJUST_BUILDING_PRODUCTION"
+        or e=="EFFECT_ADJUST_UNIT_PRODUCTION"
         or e=="EFFECT_ADJUST_DISTRICT_YIELD_BASED_ON_ADJACENCY_BONUS"
         or e=="EFFECT_ADJUST_CITY_APPEAL"
         or e=="EFFECT_ADJUST_PLAYER_FREE_RESOURCE_IMPORT_EXTRACTION"
@@ -1831,6 +1890,101 @@ local function greatPersonCost(r,rules,s,c,row)
         end
     end
 end
+
+-- Recruitment unlocks an action. Neither its later activation nor the
+-- target city's future state can be assumed at recruitment time.
+-- @supports-effect EFFECT_GRANT_BUILDING_IN_CITY_IGNORE
+-- @supports-effect EFFECT_GRANT_PLAYER_SPECIFIC_TECH_BOOST_GREAT_PERSON
+local function greatPersonDistrictAction(r,rules,s,person,action,effectType)
+    local tech=effectType=="EFFECT_GRANT_PLAYER_SPECIFIC_TECH_BOOST_GREAT_PERSON"
+    local expected=tech and "MODIFIER_PLAYER_GRANT_SPECIFIC_TECH_BOOST"
+        or "MODIFIER_SINGLE_CITY_GRANT_BUILDING_IN_CITY_IGNORE"
+    local id=action.ModifierId
+    local source="GreatPersonIndividualActionModifiers:"..tostring(person.GreatPersonIndividualType)
+    local definitions=C.Rows(rules,"Modifiers","ModifierId",id)
+    local def=definitions[1]
+    local dynamics=def and C.Rows(rules,"DynamicModifiers","ModifierType",def.ModifierType) or {}
+    local args=C.Rows(rules,"ModifierArguments","ModifierId",id)
+    local target=args[1] and args[1].Value
+    local district=person.ActionRequiresCompletedDistrictType
+    local missing=person.ActionRequiresMissingBuildingType
+    local unsupportedRequirement=false
+    for key,value in pairs(person) do
+        if type(key)=="string" and key:match("^ActionRequires")
+            and key~="ActionRequiresOwnedTile"
+            and key~="ActionRequiresCompletedDistrictType"
+            and key~="ActionRequiresMissingBuildingType"
+            and value~=nil and value~=0 and value~=false then
+            unsupportedRequirement=true;break
+        end
+    end
+    local linkCount=0
+    for _,link in ipairs(C.Rows(rules,"GreatPersonIndividualActionModifiers",
+        "GreatPersonIndividualType",person.GreatPersonIndividualType)) do
+        if link.ModifierId==id then linkCount=linkCount+1 end
+    end
+    if not s.metadata or s.metadata.visibilityScope~="player" then
+        issue(r,"great_person_action_visibility_unknown",source,id);return
+    end
+    if #C.Rows(rules,"GreatPersonIndividuals","GreatPersonIndividualType",
+        person.GreatPersonIndividualType)~=1
+        or linkCount~=1 or action.AttachmentTargetType~="GREAT_PERSON_ACTION_ATTACHMENT_TARGET_DISTRICT_IN_TILE"
+        or #definitions~=1 or def.ModifierType~=expected
+        or #dynamics~=1 or dynamics[1].CollectionType~="COLLECTION_OWNER"
+        or dynamics[1].EffectType~=effectType
+        or not exactRuleFlag(def.RunOnce,true) or not exactRuleFlag(def.NewOnly,false)
+        or not exactRuleFlag(def.Permanent,true) or not exactRuleFlag(def.Repeatable,false)
+        or def.OwnerStackLimit~=nil or def.SubjectStackLimit~=nil
+        or def.OwnerRequirementSetId~=nil or def.SubjectRequirementSetId~=nil
+        or type(target)~="string" or not exactIdentityArgument(args,tech and "TechType" or "BuildingType",target)
+        or type(district)~="string" or not district:match("^DISTRICT_[A-Z0-9_]+$")
+        or not exactRuleFlag(person.ActionRequiresOwnedTile,true)
+        or not exactRuleFlag(person.ActionEffectTileHighlighting,true)
+        or not C.Finite(tonumber(person.ActionCharges))
+        or tonumber(person.ActionCharges)<1
+        or tonumber(person.ActionCharges)~=math.floor(tonumber(person.ActionCharges))
+        or unsupportedRequirement
+        or (missing~=nil and (type(missing)~="string"
+            or not missing:match("^BUILDING_[A-Z0-9_]+$")
+            or #C.Rows(rules,"Buildings","BuildingType",missing)~=1)) then
+        issue(r,tech and "great_person_tech_action_rule_unknown" or "great_person_building_action_rule_unknown",source,id)
+        return
+    end
+    if tech then
+        local boosts=C.Rows(rules,"Boosts","TechnologyType",target)
+        local percent=boosts[1] and boosts[1].Boost
+        if missing~=nil or not target:match("^TECH_[A-Z0-9_]+$")
+            or #C.Rows(rules,"Technologies","TechnologyType",target)~=1
+            or #boosts~=1 or boosts[1].CivicType~=nil
+            or not C.Finite(percent) or percent<=0 or percent>100 then
+            issue(r,"great_person_tech_action_rule_unknown",source,id);return
+        end
+        local known=(s.knownTechs or {})[target]
+        local boosted=(s.techBoosts or {})[target]
+        local status=known==true and "already_researched" or boosted==true and "already_boosted"
+            or (known==false and boosted==false) and "not_yet_boosted" or "unknown"
+        potential(r,"great_person_action_tech_boost",id,
+            {greatPersonType=person.GreatPersonIndividualType,technologyType=target,
+             requiredDistrictType=district,attachmentTargetType=action.AttachmentTargetType,
+             activation="great_person_unit_action",baseBoostPercent=percent,
+             currentResearchStatus=status,economicValue="unpriced"},
+            "great_person_tech_boost_activation_and_progress_unknown")
+        return
+    end
+    local buildingType=target
+    local buildings=C.Rows(rules,"Buildings","BuildingType",buildingType)
+    if not buildingType:match("^BUILDING_[A-Z0-9_]+$") or #buildings~=1
+        or not exactRuleFlag(buildings[1].IsWonder,false) or buildings[1].PrereqDistrict~=district then
+        issue(r,"great_person_building_action_rule_unknown",source,id);return
+    end
+    potential(r,"great_person_action_building_grant",id,
+        {greatPersonType=person.GreatPersonIndividualType,buildingType=buildingType,
+         requiredDistrictType=district,requiresMissingBuildingType=missing,
+         attachmentTargetType=action.AttachmentTargetType,
+         activation="great_person_unit_action",targetCityStatus="unknown",
+         buildingStateStatus="unknown",economicValue="unpriced"},
+        "great_person_building_action_target_and_yields_unresolved")
+end
 local function routeYields(r,yields,source,cityID,factor,missing)
     if type(yields)~="table" then issue(r,missing,source);return end
     for _,key in ipairs(C.YIELDS) do
@@ -2112,6 +2266,44 @@ local function globalGovernorTitlePotential(r,rules,s,c)
          subjectScope="major_players",activation="after_completion_unverified"},
         "global_governor_title_settlement_unknown")
 end
+-- @supports-table GlobalParameters
+-- Match the settlement water guide, keeping the site component separate
+-- from a future city's total housing and from actual current city output.
+local function settlementWater(r,rules,s,p)
+    local function unknown(reason) issue(r,reason,"settlement_water",r.candidate.plotID) end
+    if not s.metadata or s.metadata.visibilityScope~="player" or not p or p.visible~=true
+        or p.id~=r.candidate.plotID or p.water~=false or p.mountain~=false
+        or p.isImpassable~=false or p.district~=false or type(p.freshWater)~="boolean"
+        or type(p.neighbors)~="table" or #p.neighbors~=6 then
+        unknown("settlement_water_context_unknown");return
+    end
+    local checked,coast={},false
+    for _,id in ipairs(p.neighbors) do
+        local other=s.plots[id]
+        if not integer(id) or checked[id] or id==p.id or not other or other.visible~=true
+            or other.id~=id or type(other.water)~="boolean"
+            or (other.water and type(other.lake)~="boolean") then
+            unknown("settlement_water_ring_incomplete");return
+        end
+        checked[id]=true
+        if other.water and other.lake and not p.freshWater then
+            unknown("settlement_water_readings_conflict");return
+        end
+        if other.water and not other.lake then coast=true end
+    end
+    local amounts={}
+    for _,key in ipairs({"NO_WATER","COAST","RIVER_LAKE"}) do
+        local rows=C.Rows(rules,"GlobalParameters","Name","CITY_POPULATION_"..key)
+        local value=#rows==1 and tonumber(rows[1].Value)
+        if not integer(value) then unknown("settlement_water_parameters_unknown");return end
+        amounts[key]=value
+    end
+    local kind=p.freshWater and "RIVER_LAKE" or coast and "COAST" or "NO_WATER"
+    potential(r,"settlement_water_housing","CITY_POPULATION_"..kind,
+        {plotID=p.id,waterClass=kind,baseHousing=amounts[kind],
+         bonusVsDry=amounts[kind]-amounts.NO_WATER,totalHousingStatus="unknown"},
+        "settlement_housing_modifiers_unverified")
+end
 function E.Evaluate(rules,s,c,options)
     options=options or {}
     local r={schemaVersion=1,metadata=C.Copy(s.metadata or {}),candidate=C.Copy(c),
@@ -2158,6 +2350,13 @@ function E.Evaluate(rules,s,c,options)
                     if action.ModifierId then
                         r.unlocks[#r.unlocks+1]={kind="GreatPersonAction",key=action.ModifierId,
                             status="potential_requires_activation"}
+                        local actionDef=C.Row(rules,"Modifiers","ModifierId",action.ModifierId)
+                        local actionType=actionDef and C.Row(rules,"DynamicModifiers",
+                            "ModifierType",actionDef.ModifierType)
+                        if actionType and (actionType.EffectType=="EFFECT_GRANT_BUILDING_IN_CITY_IGNORE"
+                            or actionType.EffectType=="EFFECT_GRANT_PLAYER_SPECIFIC_TECH_BOOST_GREAT_PERSON") then
+                            greatPersonDistrictAction(r,rules,s,row,action,actionType.EffectType)
+                        end
                     else issue(r,"great_person_action_rule_missing",ruleKey) end
                 end
                 if #r.unlocks>0 then issue(r,"great_person_action_context_unresolved",ruleKey) end
@@ -2209,14 +2408,14 @@ function E.Evaluate(rules,s,c,options)
                     -- for every other modifier on this chain.
                     if c.kind=="District" then
                         linkedModifiers(r,rules,s,root[3],root[2],ruleKey,
-                            {EFFECT_ADJUST_DISTRICT_BASE_YIELD_CHANGE=true})
+                            {EFFECT_ADJUST_DISTRICT_BASE_YIELD_CHANGE=true,EFFECT_ADJUST_UNIT_PRODUCTION=true})
                     elseif c.kind=="Building" or c.kind=="Wonder" then
                         -- A six-yield potential cannot contain a granted unit,
                         -- envoy, governor title or one-time yield grant.
                         linkedModifiers(r,rules,s,root[3],root[2],ruleKey,
                             {EFFECT_GRANT_UNIT_IN_CITY=true,EFFECT_GRANT_YIELD=true,
                              EFFECT_GRANT_INFLUENCE_TOKEN=true,EFFECT_ADJUST_PLAYER_GOVERNOR_POINTS=true,
-                             EFFECT_ADD_PLAYER_FAVOR=true})
+                             EFFECT_ADD_PLAYER_FAVOR=true,EFFECT_ADJUST_UNIT_PRODUCTION=true})
                     end
                 else linkedModifiers(r,rules,s,root[3],root[2],ruleKey) end
             end
@@ -2313,6 +2512,7 @@ function E.Evaluate(rules,s,c,options)
         if r.legality.status=="legal" then r.timing.completionTurns=0 end
     elseif c.kind=="Settlement" then
         local p=r._plot
+        settlementWater(r,rules,s,p)
         if p and p.visible and p.yields then
             for _,key in ipairs(C.YIELDS) do if C.Finite(p.yields[key]) then
                 add(r,"metrics",key.."_PRE_SETTLEMENT_PLOT_YIELD",p.yields[key],"settlement_plot",nil,p.id)

@@ -604,6 +604,8 @@ local function collectCity(city,snapshot)
         -- The official UI uses -1 for a city that is currently not growing.
         c.turnsUntilGrowth=growthTurns
     else issue(snapshot,"GROWTH_TURNS_UNAVAILABLE","City growth turn estimate unavailable") end
+    c.overallGrowthModifier=call(growth,"GetOverallGrowthModifier")
+    c.loyaltyGrowthModifier=call(growth,"GetLoyaltyGrowthModifier")
     c.housingGrowthModifier=call(growth,"GetHousingGrowthModifier")
     c.happinessGrowthModifier=call(growth,"GetHappinessGrowthModifier")
     c.otherGrowthModifier=call(growth,"GetOtherGrowthModifier")
@@ -849,9 +851,28 @@ function R.Snapshot(playerID,options)
     for name,value in pairs(cfg.modes) do if flag(value) then issue(s,"UNSUPPORTED_GAME_MODE",name) end end
     local techs,culture,religion=call(player,"GetTechs"),call(player,"GetCulture"),call(player,"GetReligion")
     local unknownTech,unknownCivic=false,false
+    -- Limit additional local-player reads to technologies referenced by public actions.
+    local actionIDs,targets={},{}
+    for _,action in ipairs(rules.GreatPersonIndividualActionModifiers or {}) do
+        if action.ModifierId then actionIDs[action.ModifierId]=true end
+    end
+    for _,arg in ipairs(rules.ModifierArguments or {}) do
+        if actionIDs[arg.ModifierId] and arg.Name=="TechType" and type(arg.Value)=="string" then
+            targets[arg.Value]=true
+        end
+    end
+    s.techBoosts={}
     for _,row in ipairs(rules.Technologies) do
         local held=call(techs,"HasTech",row.Index)
-        if held==nil then unknownTech=true else s.knownTechs[row.TechnologyType]=flag(held) end
+        if held==true or held==false or held==1 or held==0 then
+            s.knownTechs[row.TechnologyType]=flag(held)
+        else unknownTech=true end
+        if targets[row.TechnologyType] then
+            local triggered=call(techs,"HasBoostBeenTriggered",row.Index)
+            if triggered==true or triggered==false or triggered==1 or triggered==0 then
+                s.techBoosts[row.TechnologyType]=flag(triggered)
+            end
+        end
     end
     for _,row in ipairs(rules.Civics) do
         local held=call(culture,"HasCivic",row.Index)

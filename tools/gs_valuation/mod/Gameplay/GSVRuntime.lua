@@ -247,7 +247,7 @@ local function evaluate(snapshot,candidate,options,b)
         GSVCore.Issue(result,powerCheck.reason,"power_direct_rule_check")
     end
     if GSVForecast and GSVForecast.Apply then
-        local forecasted=GSVForecast.Apply(result,snapshot,options or {})
+        local forecasted=GSVForecast.Apply(result,snapshot,options or {},rules)
         if forecasted then result=forecasted end
     end
     return result

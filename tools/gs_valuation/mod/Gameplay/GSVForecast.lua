@@ -31,7 +31,7 @@ local function firstGrowthTurn(value)
 end
 local function unattributed(delta,bucket,key)
     local total=delta[bucket] and delta[bucket][key] or 0
-    if not C.Finite(total) or total==0 then return false end
+    if not C.Finite(total) then return true end
     local attributed=0
     for _,part in pairs(delta.byCity or {}) do
         local value=part[bucket] and part[bucket][key]
@@ -39,7 +39,127 @@ local function unattributed(delta,bucket,key)
     end
     return math.abs(total-attributed)>0.000001
 end
-local function populationProjection(result,snapshot,options,horizon,completionTurn)
+local function integral(n) return C.Finite(n) and n==math.floor(n) end
+local function near(a,b) return C.Finite(a) and C.Finite(b) and math.abs(a-b)<0.000001 end
+-- @supports-table GlobalParameters
+local function housingBands(rules)
+    local function limit(name)
+        local rows=C.Rows(rules or {},"GlobalParameters","Name","CITY_HOUSING_LEFT_"..name.."_GROWTH")
+        local n=#rows==1 and tonumber(rows[1].Value)
+        if integral(n) then return n end
+    end
+    local stop,quarter,half=limit("ZERO"),limit("25PCT"),limit("50PCT")
+    if not stop or not quarter or not half or stop>=quarter or quarter>=half then return end
+    return function(left)
+        if not integral(left) then return end
+        if left<=stop then return 0 elseif left<=quarter then return 0.25
+        elseif left<=half then return 0.5 else return 1 end
+    end
+end
+-- @supports-table Happinesses
+local function happinessBand(rules,score)
+    if not integral(score) then return end
+    local match,seen,bands=nil,{},{}
+    for _,band in ipairs(rules and rules.Happinesses or {}) do
+        local lo,hi=band.MinimumAmenityScore,band.MaximumAmenityScore
+        if (lo~=nil and not integral(lo)) or (hi~=nil and not integral(hi))
+            or (lo==nil and hi==nil) or (lo and hi and lo>hi)
+            or type(band.HappinessType)~="string" or band.HappinessType=="" or seen[band.HappinessType]
+            or not C.Finite(band.GrowthModifier) or not C.Finite(band.NonFoodYieldModifier) then return end
+        seen[band.HappinessType]=true
+        bands[#bands+1]=band
+        if (not lo or score>=lo) and (not hi or score<=hi) then
+            if match then return end
+            match=band
+        end
+    end
+    if not match then return end
+    table.sort(bands,function(a,b)
+        return (a.MinimumAmenityScore or -math.huge)<(b.MinimumAmenityScore or -math.huge)
+    end)
+    if bands[1].MinimumAmenityScore~=nil or bands[#bands].MaximumAmenityScore~=nil then return end
+    for i=2,#bands do
+        local previous=bands[i-1].MaximumAmenityScore
+        if not previous or previous+1~=bands[i].MinimumAmenityScore then return end
+    end
+    return match
+end
+local function turnsFor(remaining,rate)
+    if rate==0 then return -1 end
+    if rate>0 and C.Finite(rate) and C.Finite(remaining/rate) then
+        local n=remaining/rate
+        -- Avoid a spurious extra turn from machine epsilon at an integer boundary.
+        local nearest=math.floor(n+0.5)
+        if nearest>0 and math.abs(n-nearest)<1e-10 then return nearest end
+        return math.ceil(n)
+    end
+end
+-- Static first birth only. The city's reported surplus already includes food consumption.
+-- Require both the unrounded multiplier and the displayed baseline ETA to agree.
+local function firstBirth(row,city,food,delay,duration,rules)
+    if city.isOccupied~=false or city.loyaltyGrowthModifier~=1 then return nil,"occupation_or_loyalty_unknown" end
+    local surplus,stock,threshold=city.foodSurplus,city.foodStored,city.growthThreshold
+    local overall=city.overallGrowthModifier
+    if not nonnegative(stock) or not C.Finite(threshold) or threshold<=stock
+        or not nonnegative(surplus) or not nonnegative(overall) or not C.Finite(food)
+        or surplus+food<0 then return nil,"food_state_missing_or_deficit" end
+    local baseRate=surplus*overall
+    local baseline=turnsFor(threshold-stock,baseRate)
+    if not baseline or baseline~=city.turnsUntilGrowth or baseline~=row.baselineFirstGrowthTurn then
+        return nil,"baseline_growth_turn_mismatch"
+    end
+    row.baselineFoodPerTurn=baseRate
+    if baseline>=0 and baseline<=delay then return baseline,"growth_before_effect" end
+    local multiplier=overall
+    if (row.deltaHousing or 0)~=0 or (row.deltaAmenities or 0)~=0 then
+        local housing,bonus,other=city.housingGrowthModifier,city.happinessGrowthModifier,city.otherGrowthModifier
+        if not nonnegative(housing) or not C.Finite(bonus) or not C.Finite(other)
+            or not near(math.max(1+bonus/100+other,0)*housing,overall) then
+            return nil,"baseline_growth_multiplier_mismatch"
+        end
+        if (row.deltaHousing or 0)~=0 then
+            local band=housingBands(rules)
+            if not band or not integral(city.population) or city.population<1
+                or not C.Finite(row.baselineHousing) or not C.Finite(row.candidateHousing)
+                or not near(band(row.baselineHousing-city.population),housing) then
+                return nil,"housing_band_missing_or_mismatched"
+            end
+            housing=band(row.candidateHousing-city.population)
+            if not housing then return nil,"fractional_housing_unmodelled" end
+        end
+        if (row.deltaAmenities or 0)~=0 then
+            local before=happinessBand(rules,row.baselineNetAmenities)
+            local after=happinessBand(rules,row.candidateNetAmenities)
+            if not before or not after or not near(before.GrowthModifier,bonus)
+                or not near(before.NonFoodYieldModifier,city.happinessYieldModifier) then
+                return nil,"happiness_band_missing_or_mismatched"
+            end
+            row.baselineHappinessType=before.HappinessType
+            row.candidateHappinessType=after.HappinessType
+            row.nonFoodYieldPercentagePoints=after.NonFoodYieldModifier-before.NonFoodYieldModifier
+            bonus=after.GrowthModifier
+        end
+        multiplier=math.max(1+bonus/100+other,0)*housing
+        row.candidateHousingMultiplier=housing
+        row.candidateHappinessGrowthPercent=bonus
+    end
+    local rate=(surplus+food)*multiplier
+    local remaining=threshold-stock-delay*baseRate
+    if not nonnegative(rate) or remaining<=0 then return nil,"invalid_growth_rate" end
+    row.candidateFoodPerTurn=rate
+    row.foodRemainingAtCompletion=remaining
+    local turns=turnsFor(remaining,rate)
+    if duration and turns and (turns<0 or turns>duration) then
+        -- A finite effect expires before the first birth. Restore the original rate.
+        remaining=remaining-duration*rate
+        delay=delay+duration
+        turns=turnsFor(remaining,baseRate)
+        row.resumesBaselineAfterTurn=delay
+    end
+    if not turns then return nil,"invalid_growth_rate" end
+    return turns<0 and -1 or delay+turns,"static_food_first_birth"
+end
+local function populationProjection(result,snapshot,options,horizon,completionTurn,rules,duration)
     local effects,summary={},{}
     local plans=options.populationPlan
     if plans~=nil and type(plans)~="table" then
@@ -49,10 +169,15 @@ local function populationProjection(result,snapshot,options,horizon,completionTu
     local delta=result.delta or {}
     local globalGrowthChange=unattributed(delta,"recurring","YIELD_FOOD")
         or unattributed(delta,"metrics","HOUSING") or unattributed(delta,"metrics","AMENITIES")
-    for id,city in pairs(snapshot.cities or {}) do
+    local transient=(delta.oneTime or {}).YIELD_FOOD or 0
+    local unsupportedTiming=transient~=0 or ((delta.oneTime or {}).POPULATION or 0)~=0
+        or ((delta.duringConstruction or {}).YIELD_FOOD or 0)~=0
+        or ((delta.metrics or {}).AMENITIES_DURING_CONSTRUCTION or 0)~=0
+    for _,id in ipairs(C.Keys(snapshot.cities or {})) do
+        local city=snapshot.cities[id]
         local part=delta.byCity and (delta.byCity[tostring(id)] or delta.byCity[id]) or {}
         local recurring=part.recurring or {};local metrics=part.metrics or {}
-        local affected=globalGrowthChange or (recurring.YIELD_FOOD or 0)~=0
+        local affected=globalGrowthChange or unsupportedTiming or (recurring.YIELD_FOOD or 0)~=0
             or (metrics.HOUSING or 0)~=0 or (metrics.AMENITIES or 0)~=0
         local plan=plans and (plans[id] or plans[tostring(id)])
         local baseline=firstGrowthTurn(city.turnsUntilGrowth)
@@ -77,9 +202,7 @@ local function populationProjection(result,snapshot,options,horizon,completionTu
         local row={cityID=id,baselineFirstGrowthTurn=baseline,candidateFirstGrowthTurn=candidate,
             status=baseline==nil and "baseline_growth_unknown" or "baseline_only",
             assignmentAssumption="current_workers_unchanged"}
-        -- Project the directly modelled city metrics after construction. A
-        -- changed threshold alone does not identify the engine's food growth
-        -- response, so the citizen branch below still needs a caller plan.
+        -- Direct state changes are kept separate from their projected consequences.
         local function metric(name,observed,key)
             local change=metrics[key]
             if C.Finite(observed) then row["baseline"..name]=observed end
@@ -95,6 +218,25 @@ local function populationProjection(result,snapshot,options,horizon,completionTu
         metric("Amenities",city.amenities,"AMENITIES")
         metric("NetAmenities",city.netAmenities,"AMENITIES")
         row.metricsEffectiveFromTurn=completionTurn+1
+        if plan and plan.candidateFirstGrowthTurn~=nil then
+            row.growthSource="caller_plan"
+        elseif affected then
+            if globalGrowthChange then row.growthReason="unattributed_growth_change"
+            elseif unsupportedTiming or options.chain~=nil or (result.timing or {}).routeBranch then
+                row.growthReason="growth_timing_unmodelled"
+            elseif not snapshot.metadata or snapshot.metadata.visibilityScope~="player"
+                or snapshot.playerID==nil or city.owner~=snapshot.playerID then
+                row.growthReason="growth_visibility_unknown"
+            else
+                candidate,row.growthReason=firstBirth(row,city,recurring.YIELD_FOOD or 0,
+                    completionTurn,duration,rules)
+                if candidate~=nil then
+                    row.candidateFirstGrowthTurn=candidate
+                    row.growthSource="static_first_growth_prediction"
+                    C.Issue(result,"first_growth_projection_unverified","forecast",tostring(id),"note")
+                end
+            end
+        end
         local premature=completionTurn>0 and baseline~=nil and candidate~=nil
             and baseline~=candidate
             and (baseline>=0 and baseline<=completionTurn
@@ -111,7 +253,8 @@ local function populationProjection(result,snapshot,options,horizon,completionTu
                 row.status="unknown_citizen_assignment"
                 C.Issue(result,"population_assignment_unknown","forecast",tostring(id))
             else
-                row.status="caller_modelled_first_growth"
+                row.status=row.growthSource=="caller_plan" and "caller_modelled_first_growth"
+                    or "predicted_first_growth_with_caller_assignment"
                 row.assignmentAssumption="caller_new_citizen_yields"
                 for turn=1,horizon do
                     local candidateHas=candidate>=0 and turn>candidate
@@ -242,7 +385,7 @@ end
 local function appendIssues(result,items)
     for _,v in ipairs(items) do C.Issue(result,v.code,v.source,v.detail,"note") end
 end
-function F.Apply(result,snapshot,options)
+function F.Apply(result,snapshot,options,rules)
     options=options or {}
     for key,n in pairs(result.delta.metrics or {}) do
         if C.Finite(n) and n~=0 then C.Issue(result,"metric_future_effect_unmodelled","forecast",key) end
@@ -301,12 +444,19 @@ function F.Apply(result,snapshot,options)
         if unit=="YIELD_PRODUCTION" and delay>0 then constructionCost[unit]=amount
         else upfrontCost[unit]=amount end
     end
-    local populationEffects,populationSummary=populationProjection(result,snapshot,options,horizon,delay)
+    local populationEffects,populationSummary=populationProjection(result,snapshot,options,horizon,delay,rules,recurringDuration)
     local projected={};local series={};local cumulative={}
     local assumptions={"static_current_state","candidate_effect_starts_after_completion","one_time_effect_on_completion",
         "no_future_policy_or_technology_changes","current_workers_unchanged","first_growth_only",
         "cost_is_opportunity_spend","production_cost_evenly_spread","other_costs_on_first_turn"}
     if options.populationPlan then assumptions[#assumptions+1]="caller_population_plan" end
+    for _,city in ipairs(populationSummary) do
+        if city.growthSource=="static_first_growth_prediction" then
+            assumptions[#assumptions+1]="constant_surplus_and_modifiers_between_events"
+            assumptions[#assumptions+1]="continuous_food_no_engine_rounding"
+            break
+        end
+    end
     if delaySource=="caller_completion_time" then assumptions[#assumptions+1]="caller_completion_time" end
     if durationSource=="caller_duration" then assumptions[#assumptions+1]="caller_duration" end
     if options.chain then
@@ -367,7 +517,8 @@ function F.Apply(result,snapshot,options)
     if not result.coverage.complete then status="partial_forecast" end
     local payback={status="unpriced"}
     if type(weights)=="table" then
-        if not scoreKnown or not result.coverage.complete then payback={status="unknown",reason="incomplete_or_unpriced_inputs"}
+        if not scoreKnown then payback={status="unknown",reason="missing_price",incompleteInputs=not result.coverage.complete}
+        elseif not result.coverage.complete then payback={status="unknown",reason="incomplete_inputs"}
         elseif payoff then payback={status="repaid",turn=payoff}
         else payback={status="not_within_horizon"} end
     end

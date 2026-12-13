@@ -113,7 +113,7 @@ local arrayFields={issues=true,breakdown=true,yearly=true,assumptions=true,unloc
     rulePotentials=true,
     items=true,results=true,policySlots=true,neighbors=true,districtInstances=true,
     activeModifiersObserved=true,modifiers=true}
-local mapFields={cities=true,plots=true,byCity=true,byPlot=true,knownTechs=true,knownCivics=true,
+local mapFields={cities=true,plots=true,byCity=true,byPlot=true,knownTechs=true,knownCivics=true,techBoosts=true,
     buildings=true,districts=true,workedPlots=true,resources=true}
 function C.ToJSON(value,hint)
     local t=type(value)
