@@ -121,13 +121,34 @@ function panel.FormatResult(value)
         vector(lines,"建城中心基础预测（不含人口和宫殿）",value.cityCenter.baseAfter,false,true)
         tree(lines,"中心地块相对原地形变化",value.cityCenter.terrainChange,0)
     end
+    local founding=value.settlementProjection
+    if founding then
+        put(lines,"建城基础预测（未计额外赠送建筑及动态修正） "..scalar(founding.startEra)
+            ..(founding.capital and " 首都" or " 分城").." 人口="..scalar(founding.population))
+        put(lines,"基础住房="..scalar(founding.baseHousing).." 基础宜居="..scalar(founding.baseAmenities)
+            .." 人口耗粮="..scalar(founding.foodConsumption))
+        tree(lines,"人口基础产出",founding.populationYields,0)
+        if founding.palaceYields then tree(lines,"宫殿基础产出",founding.palaceYields,0) end
+        vector(lines,"分配市民前净产出（已扣耗粮）",founding.netBeforeWork,false,true)
+        put(lines,"首环可见无主裸地或地貌，假设取得且可工作，各选项互斥")
+        for _,option in ipairs(founding.workOptions or {}) do
+            vector(lines,"地块 "..scalar(option.plotID)..(option.netIfWorked and " 上岗后全城基础净产出" or " 单人工作增量"),
+                option.netIfWorked or option.baseYields,false,true)
+        end
+    end
     if value.powerProjection then tree(lines,"电力与燃料情景（未结算）",value.powerProjection,0) end
     if value.specialist then tree(lines,"在岗专家读数与岗位收益变化",value.specialist,0) end
+    if value.specialistOrigin then tree(lines,"调出一名专家的原岗位收益（已扣除）",value.specialistOrigin,0) end
     for _,rule in ipairs(value.rulePotentials or {}) do
         if rule.kind=="settlement_water_housing" then
             local water={RIVER_LAKE="淡水",COAST="沿海",NO_WATER="无水"}
             put(lines,"水源基础住房预测  "..scalar(water[rule.waterClass]).." "..scalar(rule.baseHousing)
                 .."  相对无水地块增加 "..scalar(rule.bonusVsDry).."  建城总住房未知")
+        elseif rule.kind=="envoy_queue_production" then
+            local status={matches="当前队列匹配",different_category="当前队列不匹配",unknown="当前队列未确认"}
+            put(lines,"使者跨档 "..scalar(rule.minimumTokens).." 城市 "..scalar(rule.cityID)
+                ..(rule.category=="BUILDING" and " 建筑" or " 区域").." 条件生产力 +"..scalar(rule.amountIfApplicable)
+                .." "..scalar(status[rule.queueStatus]).."（同城两类互斥）")
         end
     end
     local function eta(n)
@@ -156,7 +177,10 @@ function panel.FormatResult(value)
     vector(lines,"模型一次性边际",delta.oneTime,coverage.complete==true,false)
     tree(lines,"建设期边际",delta.duringConstruction,0)
     tree(lines,"其他经济指标",delta.metrics,0)
-    if value.regional then tree(lines,"区域覆盖与重叠",value.regional,0) end
+    if value.regional then
+        put(lines,"conditionalDelta 为各供电情景下的完整边际值，不再叠加基础值。")
+        tree(lines,"区域覆盖与重叠",value.regional,0)
+    end
     if value.attachmentPaths then tree(lines,"附加修正路径",value.attachmentPaths,0) end
     tree(lines,"跨城归属",delta.byCity,0)
     tree(lines,"地块归属",delta.byPlot,0)
@@ -283,7 +307,8 @@ local function visiblePlotChoices(snapshot,kind,cityID,playerID,previous)
                 include=plot.water~=true and plot.mountain~=true
             elseif plot.owner==playerID and plot.cityID==cityID then
                 if kind=="Population" then
-                    include=plot.district==false and GSVCore.Finite(plot.worked)
+                    include=(plot.district==false or (type(plot.district)=="string" and plot.district~="DISTRICT_CITY_CENTER"))
+                        and GSVCore.Finite(plot.worked)
                         and plot.worked>0
                 elseif kind=="FeatureRemoval" then include=type(plot.feature)=="string"
                 elseif kind=="ResourceHarvest" then include=type(plot.resource)=="string"
@@ -330,7 +355,8 @@ function panel.Refresh()
         detailPage=1;setStatus("地块不可用；请选择其他城市或类别")
         renderDetail();busy=false;return
     end
-    local subject={cityID=kind=="Settlement" and nil or selectedCity()}
+    local subject={}
+    if kind~="Settlement" then subject.cityID=selectedCity() end
     if selectedPlot() and kind=="Population" then
         subject.fromPlotID=selectedPlot().id
     elseif selectedPlot() and plotKinds[kind] then

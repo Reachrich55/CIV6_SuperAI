@@ -150,6 +150,22 @@ local function stacking(city)
     local held=(governor.promotions or {}).GOVERNOR_PROMOTION_RESOURCE_MANAGER_VERTICAL_INTEGRATION
     if type(held)=="boolean" then return held end
 end
+-- Bounds for an existing source under unchanged dispatch. A city with a
+-- shortfall may still power this particular building. Only a fully powered
+-- city with enough observed demand fixes its lower bound at the powered value.
+local function poweredRange(rules,city,key)
+    local xp=C.Rows(rules,"Buildings_XP2","BuildingType",key)
+    if #xp~=1 or not whole(xp[1].RequiredPower) or xp[1].RequiredPower==0
+        or not whole(xp[1].EntertainmentBonusWithPower) or not rules.Building_YieldChangesBonusWithPower then return end
+    local high={AMENITIES=xp[1].EntertainmentBonusWithPower}
+    for _,row in ipairs(C.Rows(rules,"Building_YieldChangesBonusWithPower","BuildingType",key)) do
+        if not exact(row,bonusKeys) or not six[row.YieldType] or high[row.YieldType]~=nil
+            or not nonnegative(row.YieldChange) then return end
+        high[row.YieldType]=row.YieldChange
+    end
+    local fixed=city.powered==true and whole(city.powerRequired) and city.powerRequired>=xp[1].RequiredPower
+    return {low=fixed and high or {},high=high}
+end
 local function oldSources(rules,s,group)
     local sources={}
     local converters={}
@@ -171,6 +187,7 @@ local function oldSources(rules,s,group)
                         local source=whole(location) and regionalSource(rules,city,building,location)
                         if not source then return end
                         source.otherPlant=otherPlant
+                        source.bonus=poweredRange(rules,city,key)
                         sources[#sources+1]=source
                     end
                 end
@@ -179,10 +196,68 @@ local function oldSources(rules,s,group)
     end
     return sources
 end
+local function powerComparison(row,new,bonus,overlap)
+    if not row.baseDelta or not bonus or not next(bonus.high) then return end
+    local comparison={}
+    for k,n in pairs(bonus.high) do
+        if n>0 and row.baseDelta[k]~=nil then
+            local oldMin,oldMax=0,0
+            local stacks=k=="YIELD_PRODUCTION" and row.verticalIntegration==true
+            if not stacks then
+                for _,source in ipairs(overlap) do
+                    if not source.bonus then return end
+                    local base=source.base[k] or 0
+                    oldMin=math.max(oldMin,base+(source.bonus.low[k] or 0))
+                    oldMax=math.max(oldMax,base+(source.bonus.high[k] or 0))
+                end
+            end
+            local base=new.base[k] or 0
+            comparison[k]={unpoweredMin=math.max(0,base-oldMax),unpoweredMax=math.max(0,base-oldMin),
+                poweredMin=math.max(0,base+n-oldMax),poweredMax=math.max(0,base+n-oldMin)}
+        end
+    end
+    if next(comparison) then
+        row.conditionalDelta=comparison
+        row.powerBonusStatus="total_marginal_if_old_dispatch_unchanged"
+    end
+end
 local function deficit(city,extra)
     if not whole(city.powerRequired) or not whole(city.powerFree) or not whole(city.powerTemporary)
         or city.poweredByActiveProject~=false then return end
     return math.max(0,city.powerRequired+extra-city.powerFree-city.powerTemporary)
+end
+-- Per-plant alternatives for a consumer. The same deficits are deliberately
+-- never added across overlapping supply areas.
+local function connectedFuel(rules,s,city,power,converter,rate,stock)
+    if not s.capabilities or s.capabilities.ownCitiesComplete~=true or not rules.Buildings
+        or not rules.BuildingReplaces or not rules.DistrictReplaces then return end
+    for id,target in pairs(s.cities) do
+        if target.id~=id or target.owner~=s.playerID then return end
+    end
+    local sources=oldSources(rules,s,converter.BuildingType)
+    for _,plant in ipairs(sources or {}) do
+        local distance=plant.distances[tostring(city.id)]
+        if not plant.otherPlant and whole(distance) and distance<=plant.radius then
+            local total=0
+            for id,target in pairs(s.cities) do
+                local d=plant.distances[tostring(id)]
+                if not whole(d) then total=nil;break end
+                if d<=plant.radius then
+                    local gap=deficit(target,0)
+                    if not gap then total=nil;break end
+                    total=total+gap
+                end
+            end
+            if total then
+                local before,after=math.ceil(total/rate),math.ceil((total+power.additionalDeficit)/rate)
+                power.connectedPlants=power.connectedPlants or {}
+                power.connectedPlants[tostring(plant.plotID)]={cityID=plant.cityID,building=plant.building,
+                    distance=distance,resource=converter.ResourceTypeConvertedToPower,pooledDeficit=total,
+                    beforeUnits=before,afterUnits=after,additionalUnits=after-before,stockCoversAfter=stock>=after,
+                    assumption="single_existing_plant_supplies_entire_range_no_redispatch"}
+            end
+        end
+    end
 end
 local function supply(rules,s,city,key,result)
     local rows=C.Rows(rules,"Buildings_XP2","BuildingType",key)
@@ -223,7 +298,7 @@ local function supply(rules,s,city,key,result)
             for _,recipient in ipairs(result.regional.recipients) do
                 if recipient.baseDelta and recipient.overlaps==0 then
                     recipient.extraIfSourcePowered=C.Copy(power.poweredBonuses)
-                elseif next(power.poweredBonuses) then
+                elseif next(power.poweredBonuses) and not recipient.conditionalDelta then
                     recipient.powerBonusStatus="previous_source_or_stacking_unknown"
                 end
             end
@@ -246,6 +321,7 @@ local function supply(rules,s,city,key,result)
                         power.fuelAlternatives[resource]={powerPerUnit=rate,beforeUnits=before,afterUnits=after,
                             additionalUnits=after-before,visibleStock=stock,stockCoversAfter=stock>=after,
                             assumption="isolated_city_single_fuel_if_connected"}
+                        connectedFuel(rules,s,city,power,converter,rate,stock)
                     end
                 end
             end
@@ -302,6 +378,7 @@ function P.Project(rules,s,c,building,r,add)
         local new=regionalSource(rules,city,building,nil,wonder)
         if not group or not new or (city.buildings or {})[c.key]~=false then return end
         local old=oldSources(rules,s,group)
+        local bonus=poweredRange(rules,city,c.key)
         local info={status="base_components_only",plotID=new.plotID,range=new.radius,
             family=group,recipients={},baselineComplete=old~=nil}
         r.regional=info
@@ -314,12 +391,13 @@ function P.Project(rules,s,c,building,r,add)
             elseif distance<=new.radius then
                 local row={cityID=id,distance=distance,baseDelta={},overlaps=0}
                 info.recipients[#info.recipients+1]=row
-                local previous,known={},old~=nil
+                local previous,known,overlap={},old~=nil,{}
                 for _,other in ipairs(old or {}) do
                     local d=other.distances[tostring(id)]
                     if not whole(d) then known=false
                     elseif d<=other.radius then
                         row.overlaps=row.overlaps+1
+                        overlap[#overlap+1]=other
                         if other.otherPlant then
                             known=false
                             row.mixedPlantOverlap=true
@@ -344,6 +422,7 @@ function P.Project(rules,s,c,building,r,add)
                                 "regional_base:"..c.key,id,new.plotID)
                         end
                     end
+                    powerComparison(row,new,bonus,overlap)
                 end
             end
         end

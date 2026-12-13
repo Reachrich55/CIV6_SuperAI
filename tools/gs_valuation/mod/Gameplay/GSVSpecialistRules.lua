@@ -66,6 +66,37 @@ local function rowAmounts(rows,field,amount,pattern,source,totals,components)
     return true
 end
 
+-- Use one staffed slot as the opportunity cost. Never subtract district
+-- adjacency, building income or the total across all workers.
+function S.Origin(rules,s,city,plot)
+    if not city or city.owner~=s.playerID or city.id~=plot.cityID or city.districtsComplete~=true
+        or not s.metadata or s.metadata.visibilityScope~="player" or plot.district=="DISTRICT_CITY_CENTER"
+        or not C.Finite(plot.worked) or plot.worked<1 or plot.worked~=math.floor(plot.worked)
+        or type(rules.District_CitizenGreatPersonPoints)~="table" then return end
+    local found
+    for _,d in ipairs(city.districtInstances or {}) do
+        if d.plotID==plot.id then
+            if found or d.key~=plot.district or d.complete~=true or d.pillaged~=false
+                or d.specialistWorkers~=plot.worked then return end
+            found=d
+        end
+    end
+    if not found or #C.Rows(rules,"Districts","DistrictType",plot.district)~=1 then return end
+    local yields,points={},{}
+    for _,key in ipairs(C.YIELDS) do
+        if not plot.yields or not C.Finite(plot.yields[key]) then return end
+        yields[key]=plot.yields[key]
+    end
+    for _,row in ipairs(C.Rows(rules,"District_CitizenGreatPersonPoints","DistrictType",found.key)) do
+        local key=row.GreatPersonClassType
+        if type(key)~="string" or not key:match("^GREAT_PERSON_CLASS_[A-Z0-9_]+$")
+            or points[key]~=nil or not C.Finite(row.PointsPerTurn) then return end
+        points[key]=row.PointsPerTurn
+    end
+    return {plotID=plot.id,cityID=city.id,districtType=found.key,workers=plot.worked,
+        perWorker=yields,basePointsPerWorker=points,status="staffed_origin_prediction"}
+end
+
 local function sameMap(actual,expected)
     if type(actual)~="table" then return false end
     for key,value in pairs(actual) do

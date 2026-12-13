@@ -1822,7 +1822,7 @@ local function replaceModifierRoot(r,rules,s,c,link,field)
     elseif c.kind=="Policy" or c.kind=="Government" then issue(r,"replacement_not_specified",c.kind,c.key) end
 end
 local function integer(n) return C.Finite(n) and n>=0 and n==math.floor(n) end
-local function citizenSource(r,s,c)
+local function citizenSource(r,rules,s,c)
     local from=c.parameters and c.parameters.fromPlotID
     if from==nil then issue(r,"citizen_origin_unknown",c.key);return nil end
     local old=s.plots and s.plots[from]
@@ -1830,6 +1830,9 @@ local function citizenSource(r,s,c)
         issue(r,"citizen_origin_not_visible_same_city",c.key,from);return nil
     end
     if old.district and old.district~=false then
+        local data=old.id==from and GSVSpecialistRules and GSVSpecialistRules.Origin
+            and GSVSpecialistRules.Origin(rules,s,r._city,old)
+        if data then return old,data end
         issue(r,"specialist_or_city_center_source_unmodelled",c.key,from);return nil
     end
     if not integer(old.worked) or old.worked<1 then
@@ -1846,12 +1849,21 @@ local function citizenPlotYields(r,plot,source)
     end
     return out
 end
-local function population(r,s,c)
+local function population(r,rules,s,c)
     local plot=r._plot
     if not plot or plot.visible~=true or plot.owner~=s.playerID or plot.cityID~=c.cityID then
         issue(r,"citizen_destination_not_visible_same_city",c.key,c.plotID);return
     end
-    local from=citizenSource(r,s,c)
+    local from,origin=citizenSource(r,rules,s,c)
+    local function leaveSlot()
+        if not origin then return end
+        r.specialistOrigin=origin
+        for _,class in ipairs(C.Keys(origin.basePointsPerWorker)) do
+            add(r,"recurring",class.."_POINTS",-origin.basePointsPerWorker[class],
+                "specialist_origin_base_points",c.cityID,from.id)
+        end
+        issue(r,"specialist_source_dynamic_modifiers_unverified",c.key,from.id)
+    end
     if c.parameters and c.parameters.fromPlotID==c.plotID then
         issue(r,"citizen_source_equals_destination",c.key,c.plotID);return
     end
@@ -1900,6 +1912,7 @@ local function population(r,s,c)
         end
         local old=citizenPlotYields(r,from,"citizen_origin:"..tostring(from.id))
         if not old then return end
+        leaveSlot()
         for key,n in pairs(preview.ruleYields) do
             if not six[key] or not C.Finite(n) then issue(r,"specialist_rule_yield_invalid",c.key,key) end
         end
@@ -1931,6 +1944,7 @@ local function population(r,s,c)
     end
     local before=citizenPlotYields(r,from,"citizen_origin:"..tostring(from.id))
     if not before then return end
+    leaveSlot()
     for _,key in ipairs(C.YIELDS) do
         if after[key]~=nil and before[key]~=nil then
             add(r,"recurring",key,after[key],"citizen_reassignment:destination",c.cityID,plot.id)
@@ -2279,8 +2293,38 @@ local function envoyAttachment(rules,id)
     end
     if not peace or not integer(tier) or tier<1 then return end
     local child,d,b=read(a.ModifierId)
-    if not child or child.SubjectRequirementSetId or not six[b.YieldType]
-        or not C.Finite(tonumber(b.Amount)) or tonumber(b.Amount)<=0 then return end
+    if not child or not C.Finite(tonumber(b.Amount)) or tonumber(b.Amount)<=0 then return end
+    -- @supports-effect EFFECT_ADJUST_CITY_PRODUCTION_BUILDING
+    -- @supports-effect EFFECT_ADJUST_CITY_PRODUCTION_DISTRICT
+    -- Flat production applies to one queue category at a time, not to the
+    -- city's general production yield. Validate the child scope separately.
+    local category=({EFFECT_ADJUST_CITY_PRODUCTION_BUILDING="BUILDING",
+        EFFECT_ADJUST_CITY_PRODUCTION_DISTRICT="DISTRICT"})[d.EffectType]
+    if category and exactArgs(b,{Amount=true}) then
+        local condition={category=category,amount=tonumber(b.Amount)}
+        if d.CollectionType=="COLLECTION_PLAYER_CAPITAL_CITY"
+            and child.ModifierType=="MODIFIER_PLAYER_CAPITAL_CITY_ADJUST_"..category.."_PRODUCTION"
+            and not child.SubjectRequirementSetId then
+            condition.capital=true
+        elseif d.CollectionType=="COLLECTION_PLAYER_CITIES"
+            and child.ModifierType=="MODIFIER_PLAYER_CITIES_ADJUST_"..category.."_PRODUCTION_CHANGE" then
+            local sid=child.SubjectRequirementSetId
+            local test=sid and single("RequirementSets","RequirementSetId",sid)
+            local link=test and single("RequirementSetRequirements","RequirementSetId",sid)
+            local req=link and single("Requirements","RequirementId",link.RequirementId)
+            if not req or test.RequirementSetType~="REQUIREMENTSET_TEST_ALL"
+                or req.RequirementType~="REQUIREMENT_CITY_HAS_BUILDING" then return end
+            for _,k in ipairs({"Triggered","Reverse","Persistent","Inverse"}) do
+                if not exactRuleFlag(req[k],false) then return end
+            end
+            local args=C.Rows(rules,"RequirementArguments","RequirementId",link.RequirementId)
+            if #args~=1 or not exactIdentityArgument(args,"BuildingType",args[1].Value)
+                or type(args[1].Value)~="string" or not single("Buildings","BuildingType",args[1].Value) then return end
+            condition.requiresBuilding=args[1].Value
+        else return end
+        return tier,a.ModifierId,condition
+    end
+    if child.SubjectRequirementSetId or not six[b.YieldType] then return end
     if child.ModifierType=="MODIFIER_PLAYER_CAPITAL_CITY_ADJUST_CITY_YIELD_CHANGE"
         and d.CollectionType=="COLLECTION_PLAYER_CAPITAL_CITY" and d.EffectType=="EFFECT_ADJUST_CITY_YIELD_CHANGE"
         and exactArgs(b,{YieldType=true,Amount=true}) then return tier,a.ModifierId end
@@ -2289,6 +2333,54 @@ local function envoyAttachment(rules,id)
         and exactArgs(b,{YieldType=true,Amount=true,BuildingType=true,CityStatesOnly=true})
         and tonumber(b.CityStatesOnly)==1 and type(b.BuildingType)=="string"
         and single("Buildings","BuildingType",b.BuildingType) then return tier,a.ModifierId end
+end
+local function envoyProduction(r,rules,s,path)
+    local cond=path.production
+    local function eligible(city)
+        if cond.capital then return city.isCapital end
+        local keys={cond.requiresBuilding}
+        if not rules.BuildingReplaces or city.buildingsComplete~=true then return end
+        for _,row in ipairs(C.Rows(rules,"BuildingReplaces","ReplacesBuildingType",cond.requiresBuilding)) do
+            if type(row.CivUniqueBuildingType)~="string" then return end
+            keys[#keys+1]=row.CivUniqueBuildingType
+        end
+        local match
+        for _,key in ipairs(keys) do
+            local held=city.buildings and city.buildings[key]
+            if type(held)~="boolean" then return end
+            if held then
+                if match then return end
+                match=key
+            end
+        end
+        if not match then return false end
+        if not city.buildingPillaged or city.buildingPillaged[match]~=false then return end
+        return true,match
+    end
+    local function queue(hash)
+        if not C.Finite(hash) or hash==0 or hash==-1 then return end
+        local kind,key
+        for _,t in ipairs({"Building","District","Project","Unit"}) do
+            for _,row in ipairs(C.Rows(rules,t.."s","Hash",hash)) do
+                if kind or type(row[t.."Type"])~="string" then return end
+                kind,key=string.upper(t),row[t.."Type"]
+                if kind=="BUILDING" and not exactRuleFlag(row.IsWonder,false) then return end
+            end
+        end
+        return kind,key
+    end
+    for _,city in ipairs(cityContexts(s)) do
+        local ok,matched=eligible(city)
+        if ok==true then
+            local kind,key=queue(city.currentProduction)
+            local status=not kind and "unknown" or kind==cond.category and "matches" or "different_category"
+            potential(r,"envoy_queue_production",path.child,{cityID=city.id,minimumTokens=path.minimumTokens,
+                category=cond.category,requiresBuilding=cond.requiresBuilding,matchedBuilding=matched,
+                amountIfApplicable=cond.amount,queueStatus=status,currentItem=key,
+                currentProductionChange=status=="matches" and cond.amount or nil},
+                "envoy_queue_duration_and_modifiers_unverified")
+        elseif ok~=false then issue(r,"envoy_city_prerequisite_unknown",path.child,city.id) end
+    end
 end
 local function envoyBenefits(r,rules,s,c,prior)
     local state=c.baseline
@@ -2309,18 +2401,19 @@ local function envoyBenefits(r,rules,s,c,prior)
     local trait=traits[1].TraitType
     local pending,seen={},{}
     for _,link in ipairs(C.Rows(rules,"TraitModifiers","TraitType",trait)) do
-        local tier,child=envoyAttachment(rules,link.ModifierId)
+        local tier,child,production=envoyAttachment(rules,link.ModifierId)
         if tier==prior+1 then
             if seen[child] then issue(r,"envoy_attachment_duplicate",child);return end
             seen[child]=true
             pending[#pending+1]={parent=link.ModifierId,child=child,depth=1,trait=trait,
-                minimumTokens=tier,recipientPlayerID=s.playerID,direction=1}
+                minimumTokens=tier,recipientPlayerID=s.playerID,direction=1,production=production}
         end
     end
     for _,path in ipairs(pending) do
         r.attachmentPaths=r.attachmentPaths or {}
         r.attachmentPaths[#r.attachmentPaths+1]=path
-        modifier(r,rules,s,path.child,path.parent,1,{[path.parent]=true},{snapshot=s,tokens=prior+1})
+        if path.production then envoyProduction(r,rules,s,path)
+        else modifier(r,rules,s,path.child,path.parent,1,{[path.parent]=true},{snapshot=s,tokens=prior+1}) end
     end
 end
 local function envoy(r,rules,s,c)
@@ -2472,17 +2565,19 @@ local function settlementWater(r,rules,s,p)
         {plotID=p.id,waterClass=kind,baseHousing=amounts[kind],
          bonusVsDry=amounts[kind]-amounts.NO_WATER,totalHousingStatus="unknown"},
         "settlement_housing_modifiers_unverified")
+    return amounts[kind]
 end
 -- @supports-table Terrain_YieldChanges
 -- Unowned sites expose terrain, feature and visible resources only. Do not
 -- read a hidden resource or treat the new centre as an already worked tile.
-local function centerProjection(rules,s,p,c)
-    if not p or p.id~=c.plotID or p.visible~=true or not s.metadata or s.metadata.visibilityScope~="player"
-        or (p.owner~=-1 and p.owner~=s.playerID) or p.water~=false or p.mountain~=false
+local function visibleTile(rules,s,p,id,center)
+    if not p or p.id~=id or p.visible~=true or not s.metadata or s.metadata.visibilityScope~="player"
+        or (p.owner~=-1 and not (center and p.owner==s.playerID)) or type(p.water)~="boolean"
+        or (center and p.water) or p.mountain~=false
         or p.isImpassable~=false or p.district~=false or p.improvement~=false
         or type(p.terrain)~="string" or p.feature==nil then return end
     local terrain=C.Rows(rules,"Terrains","TerrainType",p.terrain)
-    if #terrain~=1 or not exactRuleFlag(terrain[1].Water,false)
+    if #terrain~=1 or not exactRuleFlag(terrain[1].Water,p.water)
         or not exactRuleFlag(terrain[1].Impassable,false) then return end
     local before,removed,after={}, {}, {}
     local function read(t,f,v,remove)
@@ -2501,15 +2596,19 @@ local function centerProjection(rules,s,p,c)
     local remove=false
     if p.feature~=false then
         local feature=C.Rows(rules,"Features","FeatureType",p.feature)
-        if #feature~=1 or not exactRuleFlag(feature[1].Settlement,true)
+        if #feature~=1 or (center and not exactRuleFlag(feature[1].Settlement,true))
             or not exactRuleFlag(feature[1].NaturalWonder,false) then return end
-        remove=exactRuleFlag(feature[1].Removable,true)
-        if not remove and not exactRuleFlag(feature[1].Removable,false) then return end
+        remove=center and exactRuleFlag(feature[1].Removable,true)
+        if center and not remove and not exactRuleFlag(feature[1].Removable,false) then return end
         if not read("Feature_YieldChanges","FeatureType",p.feature,remove) then return end
     end
     if p.resource then
         if #C.Rows(rules,"Resources","ResourceType",p.resource)~=1
             or not read("Resource_YieldChanges","ResourceType",p.resource,false) then return end
+    end
+    if not center then
+        for _,key in ipairs(C.YIELDS) do after[key]=after[key] or 0 end
+        return after
     end
     local floors={}
     for _,key in ipairs({"YIELD_FOOD","YIELD_PRODUCTION"}) do
@@ -2522,9 +2621,104 @@ local function centerProjection(rules,s,p,c)
     for _,key in ipairs(C.YIELDS) do
         before[key]=before[key] or 0;after[key]=after[key] or 0
     end
-    return {plotID=c.plotID,status="visible_base_prediction",floors=floors,baseBefore=before,
+    return {plotID=id,status="visible_base_prediction",floors=floors,baseBefore=before,
         removedFeatureYields=removed,featureCleared=remove,baseAfter=after,
         terrainChange=C.Difference(after,before),scope="center_tile_only_no_population_or_palace"}
+end
+
+-- @supports-table StartEras
+-- Only the city components below are modelled. Free buildings at later
+-- starts, traits and city modifiers remain outside this comparison.
+local function foundingProjection(r,rules,s,p,water)
+    local cfg=s.metadata.configuration or {}
+    local function unknown(reason) issue(r,reason,"settlement_projection",p.id) end
+    if not s.capabilities or s.capabilities.ownCitiesComplete~=true or type(s.cities)~="table" then
+        return unknown("settlement_capital_status_unknown")
+    end
+    local capital=next(s.cities)==nil
+    if capital then
+        if not integer(cfg.startTurn) or s.turn~=cfg.startTurn then
+            return unknown("settlement_capital_status_unknown")
+        end
+    else
+        local capitals=0
+        for id,city in pairs(s.cities) do
+            if city.id~=id or city.owner~=s.playerID or type(city.isCapital)~="boolean" then
+                return unknown("settlement_capital_status_unknown")
+            end
+            if city.isCapital then capitals=capitals+1 end
+        end
+        if capitals~=1 then return unknown("settlement_capital_status_unknown") end
+    end
+    local eras=C.Rows(rules,"StartEras","EraType",cfg.startEra)
+    if type(cfg.startEra)~="string" or #eras~=1 then return unknown("settlement_start_era_unknown") end
+    local suffix=capital and "Capital" or "OtherCities"
+    local pop=eras[1]["StartingPopulation"..suffix]
+    local housing=eras[1]["StartingHousing"..suffix]
+    local amenities=eras[1]["StartingAmenities"..suffix]
+    if not integer(pop) or pop<1 or not integer(housing) or not integer(amenities) then
+        return unknown("settlement_start_era_fields_unknown")
+    end
+    local function parameter(name)
+        local rows=C.Rows(rules,"GlobalParameters","Name",name)
+        local n=#rows==1 and tonumber(rows[1].Value)
+        if integer(n) then return n end
+    end
+    local science=parameter("SCIENCE_PERCENTAGE_YIELD_PER_POP")
+    local culture=parameter("CULTURE_PERCENTAGE_YIELD_PER_POP")
+    local consumption=parameter("CITY_FOOD_CONSUMPTION_PER_POPULATION")
+    if not science or not culture or not consumption then return unknown("settlement_population_rules_unknown") end
+    local model={status="partial_base_prediction",plotID=p.id,startEra=cfg.startEra,capital=capital,
+        population=pop,populationYields={YIELD_SCIENCE=pop*science/100,YIELD_CULTURE=pop*culture/100},
+        foodConsumption=pop*consumption,startHousing=housing,startAmenities=amenities,
+        waterHousing=water,workOptions={},assignment="unselected",scope="before_free_buildings_and_modifiers"}
+    local gross=C.Merge(C.Copy(r.cityCenter.baseAfter),model.populationYields)
+    if capital then
+        local rows=C.Rows(rules,"Buildings","BuildingType","BUILDING_PALACE")
+        local b=rows[1]
+        local changes=C.Rows(rules,"Building_YieldChanges","BuildingType","BUILDING_PALACE")
+        if #rows~=1 or not exactRuleFlag(b.Capital,true) or b.PrereqDistrict~="DISTRICT_CITY_CENTER"
+            or not integer(b.Housing) or not integer(b.Entertainment) or b.Maintenance~=0 or #changes==0 then
+            return unknown("settlement_palace_unknown")
+        end
+        local palace={}
+        for _,row in ipairs(changes) do
+            if not six[row.YieldType] or palace[row.YieldType]~=nil or not C.Finite(row.YieldChange) then
+                return unknown("settlement_palace_unknown")
+            end
+            palace[row.YieldType]=row.YieldChange
+        end
+        model.palaceYields=palace
+        model.palaceHousing=b.Housing
+        model.palaceAmenities=b.Entertainment
+        C.Merge(gross,palace)
+        housing=housing+b.Housing
+        amenities=amenities+b.Entertainment
+    end
+    if water then model.baseHousing=water+housing end
+    model.baseAmenities=amenities
+    model.grossBeforeWork=gross
+    model.netBeforeWork=C.Copy(gross)
+    model.netBeforeWork.YIELD_FOOD=gross.YIELD_FOOD-model.foodConsumption
+    r.settlementProjection=model
+    -- A choice adds exactly one worked tile. No automatic yield preferences
+    -- or implicit transfers from another city, even for multi-population starts.
+    local ids={}
+    if type(p.neighbors)~="table" or #p.neighbors~=6 then return unknown("settlement_work_ring_incomplete") end
+    for _,id in ipairs(p.neighbors) do
+        if not integer(id) or id==p.id or ids[id] then return unknown("settlement_work_ring_incomplete") end
+        ids[id]=true
+    end
+    for _,id in ipairs(C.Keys(ids)) do
+        local tile=visibleTile(rules,s,s.plots[id],id,false)
+        if tile then
+            local option={plotID=id,baseYields=tile,remainingPopulation=pop-1}
+            if pop==1 then option.netIfWorked=C.Merge(C.Copy(model.netBeforeWork),tile) end
+            model.workOptions[#model.workOptions+1]=option
+        end
+    end
+    model.workOptionsScope="visible_unowned_unimproved_first_ring_if_acquired_and_workable"
+    if #model.workOptions<6 then unknown("settlement_work_options_partial") end
 end
 function E.Evaluate(rules,s,c,options)
     options=options or {}
@@ -2675,7 +2869,7 @@ function E.Evaluate(rules,s,c,options)
             issue(r,"governor_assignment_and_establishment_unresolved",c.key)
         end
     elseif c.kind=="Population" then
-        population(r,s,c)
+        population(r,rules,s,c)
     elseif c.kind=="TradeRoute" then
         tradeRoute(r,rules,s,c)
     elseif c.kind=="FeatureRemoval" or c.kind=="ResourceHarvest" then
@@ -2734,14 +2928,16 @@ function E.Evaluate(rules,s,c,options)
         if r.legality.status=="legal" then r.timing.completionTurns=0 end
     elseif c.kind=="Settlement" then
         local p=r._plot
-        settlementWater(r,rules,s,p)
+        local water=settlementWater(r,rules,s,p)
         if p and p.visible and p.yields then
             for _,key in ipairs(C.YIELDS) do if C.Finite(p.yields[key]) then
                 add(r,"metrics",key.."_PRE_SETTLEMENT_PLOT_YIELD",p.yields[key],"settlement_plot",nil,p.id)
             else issue(r,"settlement_yield_unknown",c.key,key) end end
         else issue(r,"settlement_plot_unavailable",c.key) end
-        if r.legality.status~="illegal" then r.cityCenter=centerProjection(rules,s,p,c) end
-        if r.cityCenter then issue(r,"settlement_center_dynamic_yields_unknown",c.key)
+        if r.legality.status~="illegal" then r.cityCenter=visibleTile(rules,s,p,c.plotID,true) end
+        if r.cityCenter then
+            foundingProjection(r,rules,s,p,water)
+            issue(r,"settlement_center_dynamic_yields_unknown",c.key)
         else issue(r,"settlement_city_center_yield_transform_unknown",c.key) end
         if r.legality.status=="legal" then r.timing.completionTurns=0 end
         if not c.parameters or not integer(c.parameters.unitID) then issue(r,"settler_unit_consumption_unpriced",c.key) end

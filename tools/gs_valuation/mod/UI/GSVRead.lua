@@ -1,7 +1,7 @@
 -- Native UI getters only. No RequestOperation, setters, RNG or CoreFix calls.
 include("GSVCore")
 local R={}
-local TABLES={"Yields","GlobalParameters","GameSpeeds","Difficulties","Eras","Continents","TerrainClasses","TerrainClass_Terrains","Terrains","Features","Resources","Resources_XP2","Resource_Consumption",
+local TABLES={"Yields","GlobalParameters","GameSpeeds","Difficulties","Eras","StartEras","Continents","TerrainClasses","TerrainClass_Terrains","Terrains","Features","Resources","Resources_XP2","Resource_Consumption",
  "Terrain_YieldChanges","Feature_YieldChanges","Feature_AdjacentYields","Resource_YieldChanges","Resource_Harvests","Feature_Removes",
  "Buildings","Buildings_XP2","Building_YieldChanges","Building_YieldChangesBonusWithPower","Building_YieldDistrictCopies","Building_TourismBombs_XP2",
  "Building_CitizenYieldChanges","Building_GreatWorks","GreatWorks","GreatWork_YieldChanges",
@@ -265,6 +265,8 @@ local function config()
         "GAMEMODE_DRAMATICAGES","GAMEMODE_APOCALYPSE","GAMEMODE_BARBARIAN_CLANS","GAMEMODE_ZOMBIES",
         "GAMEMODE_TECH_CIVIC_SHUFFLE"}) do mode[key]=static(GameConfiguration,"GetValue",key) end
     return {ruleset=static(GameConfiguration,"GetRuleSet"),gameSpeed=static(GameConfiguration,"GetGameSpeedType"),
+        startEra=typeName("Eras",static(GameConfiguration,"GetStartEra"),"EraType"),
+        startTurn=static(GameConfiguration,"GetStartTurn"),
         mods=mods,modsReadError=modsError or (rawMods==nil and "active_mods_unavailable" or nil),
         modes=mode,gameVersion=static(UI,"GetAppVersion")}
 end
