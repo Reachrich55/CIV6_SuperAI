@@ -5,6 +5,7 @@ include("GSVEvaluator")
 include("GSVSpecialistRules")
 include("GSVAdjacencyRules")
 include("GSVPowerRules")
+include("GSVDirectRules")
 include("GSVForecast")
 
 local API = {Version=1}

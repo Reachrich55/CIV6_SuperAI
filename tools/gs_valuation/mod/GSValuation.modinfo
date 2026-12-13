@@ -17,6 +17,7 @@
       <File>Gameplay/GSVEvaluator.lua</File><File>Gameplay/GSVSpecialistRules.lua</File>
       <File>Gameplay/GSVAdjacencyRules.lua</File><File>Gameplay/GSVPowerRules.lua</File>
       <File>Gameplay/GSVForecast.lua</File>
+      <File>Gameplay/GSVDirectRules.lua</File>
       <File>UI/GSVRead.lua</File>
     </ImportFiles>
     <AddGameplayScripts id="GSV_Service" criteria="GSV_GS"><File>Gameplay/GSVRuntime.lua</File></AddGameplayScripts>
@@ -29,6 +30,7 @@
     <File>Gameplay/GSVEvaluator.lua</File><File>Gameplay/GSVSpecialistRules.lua</File>
     <File>Gameplay/GSVAdjacencyRules.lua</File><File>Gameplay/GSVPowerRules.lua</File>
     <File>Gameplay/GSVForecast.lua</File>
+    <File>Gameplay/GSVDirectRules.lua</File>
     <File>Gameplay/GSVRuntime.lua</File><File>UI/GSVRead.lua</File>
     <File>UI/GSVPanel.lua</File><File>UI/GSVPanel.xml</File>
   </Files>

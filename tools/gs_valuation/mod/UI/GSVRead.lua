@@ -3,6 +3,8 @@ include("GSVCore")
 local R={}
 local TABLES={"Yields","GlobalParameters","GameSpeeds","Difficulties","Eras","StartEras","Continents","TerrainClasses","TerrainClass_Terrains","Terrains","Features","Resources","Resources_XP2","Resource_Consumption",
  "Terrain_YieldChanges","Feature_YieldChanges","Feature_AdjacentYields","Resource_YieldChanges","Resource_Harvests","Feature_Removes",
+ "AppealHousingChanges","District_BuildChargeProductions","Building_BuildChargeProductions","Project_ResourceCosts",
+ "TechnologyRandomCosts","CivicRandomCosts","RandomEvents","RandomEvent_Yields",
  "Buildings","Buildings_XP2","Building_YieldChanges","Building_YieldChangesBonusWithPower","Building_YieldDistrictCopies","Building_TourismBombs_XP2",
  "Building_CitizenYieldChanges","Building_GreatWorks","GreatWorks","GreatWork_YieldChanges",
  "Building_YieldsPerEra","Building_GreatPersonPoints","BuildingModifiers","BuildingPrereqs","BuildingPrereqsOr",
@@ -596,6 +598,7 @@ local function collectCity(city,snapshot)
     c.production=c.yields.YIELD_PRODUCTION
     local growth=call(city,"GetGrowth")
     c.housing=call(growth,"GetHousing")
+    c.housingFromWater=call(growth,"GetHousingFromWater")
     c.amenities=call(growth,"GetAmenities")
     c.amenitiesNeeded=call(growth,"GetAmenitiesNeeded")
     if c.amenities and c.amenitiesNeeded then c.netAmenities=c.amenities-c.amenitiesNeeded end
@@ -904,10 +907,41 @@ function R.Snapshot(playerID,options)
     else issue(s,"DIFFICULTY_READ_UNAVAILABLE","Player difficulty ID unavailable") end
     local speed=GameInfo.GameSpeeds and GameInfo.GameSpeeds[cfg.gameSpeed]
     s.speedCostMultiplier=speed and speed.CostMultiplier
+    s.gameSpeedType=speed and speed.GameSpeedType
     if not s.speedCostMultiplier then issue(s,"GAME_SPEED_UNKNOWN","Missing active game-speed cost multiplier") end
     for name,value in pairs(cfg.modes) do if flag(value) then issue(s,"UNSUPPORTED_GAME_MODE",name) end end
     local techs,culture,religion=call(player,"GetTechs"),call(player,"GetCulture"),call(player,"GetReligion")
+    local unlockCost=call(culture,"GetCostToUnlockPolicies")
+    if GSVCore.Finite(unlockCost) and unlockCost>=0 then s.player.policyUnlockCost=unlockCost end
     local unknownTech,unknownCivic=false,false
+    -- These quotes can change within a turn. Keep the observation in the
+    -- signature and never ask for the roll of a locked future technology.
+    local randomKeys,quotes={},{}
+    for _,kind in ipairs({"Technology","Civic"}) do
+        for _,rule in ipairs(rules[kind.."RandomCosts"] or {}) do
+            local key=rule[kind.."Type"]
+            if type(key)=="string" then randomKeys[key]=true end
+        end
+    end
+    local count=0
+    local function recordQuote(system,row,tech)
+        local key=row.TechnologyType or row.CivicType
+        if not randomKeys[key] then return end
+        count=count+1
+        if count>64 then issue(s,"RANDOM_RESEARCH_LIMIT","Too many random research subjects");return end
+        local allowed=call(system,tech and "CanResearch" or "CanProgress",row.Index)
+        local quote={}
+        quotes[key]=quote
+        if allowed==true or allowed==false or allowed==0 or allowed==1 then quote.allowed=flag(allowed) end
+        if quote.allowed then
+            local cost=call(system,tech and "GetResearchCost" or "GetCultureCost",row.Index)
+            local progress=call(system,tech and "GetResearchProgress" or "GetCulturalProgress",row.Index)
+            if GSVCore.Finite(cost) and cost>0 and GSVCore.Finite(progress) and progress>=0 then
+                quote.cost=cost;quote.progress=progress
+            end
+        end
+    end
+    s.player.randomResearchQuotes=quotes
     -- Limit additional local-player reads to technologies referenced by public actions.
     local actionIDs,targets={},{}
     for _,action in ipairs(rules.GreatPersonIndividualActionModifiers or {}) do
@@ -920,6 +954,7 @@ function R.Snapshot(playerID,options)
     end
     s.techBoosts={}
     for _,row in ipairs(rules.Technologies) do
+        recordQuote(techs,row,true)
         local held=call(techs,"HasTech",row.Index)
         if held==true or held==false or held==1 or held==0 then
             s.knownTechs[row.TechnologyType]=flag(held)
@@ -932,6 +967,7 @@ function R.Snapshot(playerID,options)
         end
     end
     for _,row in ipairs(rules.Civics) do
+        recordQuote(culture,row,false)
         local held=call(culture,"HasCivic",row.Index)
         if held==nil then unknownCivic=true else s.knownCivics[row.CivicType]=flag(held) end
     end
@@ -1332,10 +1368,22 @@ function R.Candidates(snapshot,kind,subject)
                     end
                 elseif kind=="Technology" or kind=="Civic" then
                     local system=call(player,kind=="Technology" and "GetTechs" or "GetCulture")
-                    c.legality=legal(call(system,kind=="Technology" and "CanResearch" or "CanProgress",row.Index),"official_research_query")
-                    local cost=call(system,kind=="Technology" and "GetResearchCost" or "GetCultureCost",row.Index)
-                    local progress=call(system,kind=="Technology" and "GetResearchProgress" or "GetCulturalProgress",row.Index)
-                    if cost~=nil and progress~=nil then c.costs[kind=="Technology" and "YIELD_SCIENCE" or "YIELD_CULTURE"]=math.max(0,cost-progress) end
+                    local randomized=GSVCore.Row(rules,kind.."RandomCosts",kind.."Type",c.key)
+                    if randomized then
+                        local quote=(snapshot.player.randomResearchQuotes or {})[c.key] or {}
+                        c.legality=legal(quote.allowed,"official_research_query")
+                        if quote.allowed and quote.cost and quote.progress then
+                            c.costs[kind=="Technology" and "YIELD_SCIENCE" or "YIELD_CULTURE"]=math.max(0,quote.cost-quote.progress)
+                            c.preview={researchCost=quote.cost,researchProgress=quote.progress}
+                        end
+                    else
+                        c.legality=legal(call(system,kind=="Technology" and "CanResearch" or "CanProgress",row.Index),"official_research_query")
+                        local cost=call(system,kind=="Technology" and "GetResearchCost" or "GetCultureCost",row.Index)
+                        local progress=call(system,kind=="Technology" and "GetResearchProgress" or "GetCulturalProgress",row.Index)
+                        if GSVCore.Finite(cost) and cost>=0 and GSVCore.Finite(progress) and progress>=0 then
+                            c.costs[kind=="Technology" and "YIELD_SCIENCE" or "YIELD_CULTURE"]=math.max(0,cost-progress)
+                        end
+                    end
                 elseif kind=="Policy" then
                     local culture=call(player,"GetCulture")
                     local unlocked=call(culture,"IsPolicyUnlocked",row.Hash)
@@ -1378,7 +1426,8 @@ function R.Candidates(snapshot,kind,subject)
                         local placement=static(ImprovementBuilder,"CanHaveImprovement",plot,row.Index,call(player,"GetTeam"))
                         -- Placement is not sufficient: unit, charge, unlock and action checks differ.
                         c.parameters.placementAllowed=placement
-                        c.legality=legal(placement==false and false or nil,"worker_operation_not_validated")
+                        if placement==false then c.legality=legal(false,"ImprovementBuilder.CanHaveImprovement")
+                        else c.legality=legal(nil,"worker_operation_not_validated") end
                     end
                     local unit=ownedUnit(player,params.unitID)
                     if unit and p and p.visible then

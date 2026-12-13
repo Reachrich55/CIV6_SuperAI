@@ -87,7 +87,7 @@ local function tableYields(r,rules,tableName,field,key,amount,cityID,plotID)
         end
     end
 end
-local function staticRow(r,rules,tableName,field,key,cityID,regional)
+local function staticRow(r,rules,tableName,field,key,cityID,regional,deferHousing)
     local row=C.Row(rules,tableName,field,key)
     if not row then issue(r,"missing_rule",tableName,key);return end
     local function number(name)
@@ -98,7 +98,7 @@ local function staticRow(r,rules,tableName,field,key,cityID,regional)
         return n
     end
     local housing=number("Housing")
-    if housing and housing~=0 then
+    if housing and housing~=0 and not deferHousing then
         local divisor=1
         if tableName=="Improvements" then
             local tiles=row.TilesRequired==nil and 1 or number("TilesRequired")
@@ -1474,7 +1474,9 @@ end
 local function district(r,rules,s,c,row)
     local city,plot=r._city,r._plot
     if not city or not plot then issue(r,"city_and_plot_required",c.kind,c.key);return end
-    staticRow(r,rules,"Districts","DistrictType",c.key,city.id)
+    local variable=c.key=="DISTRICT_NEIGHBORHOOD" or C.Row(rules,"AppealHousingChanges","DistrictType",c.key)~=nil
+    staticRow(r,rules,"Districts","DistrictType",c.key,city.id,false,variable)
+    if variable and not GSVDirectRules then issue(r,"appeal_housing_unavailable",c.key) end
     points(r,rules,"District_GreatPersonPoints","DistrictType",c.key,city.id)
     local preview=c.preview and c.preview.adjacency
     if preview then
@@ -2951,6 +2953,7 @@ function E.Evaluate(rules,s,c,options)
         end
     elseif c.kind=="Envoy" then envoy(r,rules,s,c)
     else issue(r,"unsupported_candidate_kind",c.kind,c.key) end
+    if GSVDirectRules then GSVDirectRules.Apply(rules,s,c,r,options,add) end
     if s.player and s.player.activeModifiersObserved and s.capabilities and s.capabilities.activeModifiersComplete~=true then
         issue(r,"active_modifiers_incomplete",c.kind)
     end

@@ -84,6 +84,23 @@ local function happinessBand(rules,score)
     end
     return match
 end
+-- @supports-table Happinesses_XP1
+-- A rate attributable to amenities only, independent of the food clock.
+local function loyalty(rules,city,row)
+    local before=happinessBand(rules,row.baselineNetAmenities)
+    local after=happinessBand(rules,row.candidateNetAmenities)
+    if not before or not after or not near(before.GrowthModifier,city.happinessGrowthModifier)
+        or not near(before.NonFoodYieldModifier,city.happinessYieldModifier) then return end
+    local function rate(band)
+        local rows=C.Rows(rules,"Happinesses_XP1","HappinessType",band.HappinessType)
+        if #rows==1 and integral(rows[1].IdentityPerTurnChange) then return rows[1].IdentityPerTurnChange end
+    end
+    local current,nextRate=rate(before),rate(after)
+    if current and nextRate then
+        return {before=current,after=nextRate,delta=nextRate-current,
+            fromBand=before.HappinessType,toBand=after.HappinessType,status="amenities_only_fixed_population"}
+    end
+end
 local function turnsFor(remaining,rate)
     if rate==0 then return -1 end
     if rate>0 and C.Finite(rate) and C.Finite(remaining/rate) then
@@ -218,6 +235,12 @@ local function populationProjection(result,snapshot,options,horizon,completionTu
         metric("Amenities",city.amenities,"AMENITIES")
         metric("NetAmenities",city.netAmenities,"AMENITIES")
         row.metricsEffectiveFromTurn=completionTurn+1
+        if row.deltaAmenities and row.deltaAmenities~=0 and not globalGrowthChange
+            and snapshot.metadata and snapshot.metadata.visibilityScope=="player" and city.owner==snapshot.playerID
+            and snapshot.playerID~=nil and rules and rules.Happinesses_XP1 then
+            row.amenityLoyalty=loyalty(rules,city,row)
+            if not row.amenityLoyalty then row.amenityLoyaltyStatus="unknown" end
+        end
         if plan and plan.candidateFirstGrowthTurn~=nil then
             row.growthSource="caller_plan"
         elseif affected then
@@ -524,7 +547,7 @@ function F.Apply(result,snapshot,options,rules)
     end
     result.forecast={status=status,horizonTurns=horizon,completionTurns=delay,completionSource=delaySource,
         durationTurns=recurringDuration,durationSource=durationSource,
-        inputProvenance=(options.chain~=nil or options.populationPlan~=nil
+        inputProvenance=(options.chain~=nil or options.populationPlan~=nil or options.fertilityEvent~=nil
             or options.completionTurns~=nil or options.durationTurns~=nil)
             and "caller_modelled" or "observed_or_rule",
         assumptions=assumptions,yearly=series,netByYield=mapCopy(cumulative),costs=estimatedCost,

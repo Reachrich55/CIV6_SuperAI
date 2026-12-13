@@ -134,6 +134,25 @@ function panel.FormatResult(value)
         for _,option in ipairs(founding.workOptions or {}) do
             vector(lines,"地块 "..scalar(option.plotID)..(option.netIfWorked and " 上岗后全城基础净产出" or " 单人工作增量"),
                 option.netIfWorked or option.baseYields,false,true)
+            if option.adjacentWonder then tree(lines,"工作格自然奇观相邻",option.adjacentWonder,0) end
+            if option.netWithAdjacency then tree(lines,"含相邻的全城净产出方案（互斥）",option.netWithAdjacency,0) end
+            if option.adjacencyStatus=="unknown" then put(lines,"该工作格相邻加成未确认") end
+        end
+    end
+    if value.appealHousing then tree(lines,"社区住房（当前魅力预测）",value.appealHousing,0) end
+    if value.aqueductHousing then tree(lines,"引水渠水源与区域住房",value.aqueductHousing,0) end
+    if value.districtCapacity then tree(lines,"区域容量与下个解锁人口",value.districtCapacity,0) end
+    if value.chargeProduction then tree(lines,"一次建造加速（取整前，未消耗次数）",value.chargeProduction,0) end
+    if value.extraction then tree(lines,"战略资源基础开采（未计库存上限）",value.extraction,0) end
+    if value.projectResource then tree(lines,"项目开工资源需求（未重复扣除）",value.projectResource,0) end
+    if value.researchCostRange then tree(lines,"研究成本备选值与当前报价",value.researchCostRange,0) end
+    if value.policyUnlock then tree(lines,"本次调整共用的解锁报价",value.policyUnlock,0) end
+    if value.adjacentWonder then tree(lines,"自然奇观相邻（按奇观与按格两种方案互斥）",value.adjacentWonder,0) end
+    if value.fertilityScenario then tree(lines,"假设地块受灾的增产情景（不计损失）",value.fertilityScenario,0) end
+    if value.fertilityAlternatives then
+        put(lines,"受灾地块条件增产均值（分情景，未计发生率、减灾和损失）")
+        for _,event in ipairs(GSVCore.Keys(value.fertilityAlternatives)) do
+            tree(lines,event,value.fertilityAlternatives[event].conditionalMean,0)
         end
     end
     if value.powerProjection then tree(lines,"电力与燃料情景（未结算）",value.powerProjection,0) end
@@ -157,6 +176,10 @@ function panel.FormatResult(value)
         return "未知"
     end
     for _,row in ipairs(forecast.population or {}) do
+        if row.amenityLoyalty then
+            put(lines,"城市 "..scalar(row.cityID).." 宜居度带来的每回合忠诚度 "
+                ..scalar(row.amenityLoyalty.before).." → "..scalar(row.amenityLoyalty.after))
+        elseif row.amenityLoyaltyStatus=="unknown" then put(lines,"宜居度带来的忠诚度未确认") end
         if row.growthSource or row.growthReason then
             put(lines,"城市 "..scalar(row.cityID).." 首次增口预测  基线 "..eta(row.baselineFirstGrowthTurn)
                 .." → 候选 "..eta(row.candidateFirstGrowthTurn))
